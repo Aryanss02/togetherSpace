@@ -1,0 +1,81 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoomRole {
+  OWNER
+  MEMBER
+}
+
+enum RoomPrivacy {
+  PRIVATE
+  PUBLIC
+}
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  avatar       String?
+  bio          String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  rooms        RoomMember[]
+  createdRooms Room[]   @relation("RoomCreator")
+  messages     Message[]
+}
+
+model Room {
+  id          String       @id @default(uuid())
+  name        String
+  inviteCode  String       @unique @default(uuid())
+  privacy     RoomPrivacy  @default(PRIVATE)
+  activeActivity String     @default("games")
+  watchVideoId   String?
+  watchWorkspaceOpen Boolean @default(false)
+  watchIsPlaying Boolean  @default(false)
+  watchCurrentTime Float  @default(0)
+  watchUpdatedAt DateTime @default(now())
+  gameState      String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  creatorId   String
+  creator     User         @relation("RoomCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+  members     RoomMember[]
+  messages    Message[]
+}
+
+model RoomMember {
+  id       String   @id @default(uuid())
+  role     RoomRole @default(MEMBER)
+  joinedAt DateTime @default(now())
+
+  userId   String
+  roomId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  room     Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roomId])
+}
+
+model Message {
+  id        String   @id @default(uuid())
+  content   String
+  createdAt DateTime @default(now())
+
+  userId    String
+  roomId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  room      Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, createdAt])
+}
