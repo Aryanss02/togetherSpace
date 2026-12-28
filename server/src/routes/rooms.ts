@@ -220,6 +220,57 @@ router.get('/:roomId/youtube/search', requireAuth, async (req, res) => {
   }
 })
 // Get room details. Only existing room members can access it.
+router.get('/:roomId/games/tictactoe/leaderboard', requireAuth, async (req, res) => {
+  try {
+    const roomId = String(req.params.roomId)
+    const userId = res.locals.userId as string
+    const membership = await prisma.roomMember.findUnique({
+      where: { userId_roomId: { userId, roomId } },
+      select: { id: true },
+    })
+
+    if (!membership) {
+      return res.status(404).json({
+        success: false,
+        message: 'Room not found or you are not a member.',
+      })
+    }
+
+    const stats = await prisma.gamePlayerStat.findMany({
+      where: { roomId, totalMatches: { gt: 0 } },
+      orderBy: [
+        { wins: 'desc' },
+        { winRate: 'desc' },
+        { totalMatches: 'desc' },
+      ],
+      take: 50,
+      include: {
+        user: { select: { id: true, name: true, avatar: true } },
+      },
+    })
+
+    return res.status(200).json({
+      success: true,
+      leaderboard: stats.map((stat) => ({
+        userId: stat.userId,
+        name: stat.user.name,
+        avatar: stat.user.avatar,
+        wins: stat.wins,
+        losses: stat.losses,
+        draws: stat.draws,
+        totalMatches: stat.totalMatches,
+        winRate: stat.winRate,
+      })),
+    })
+  } catch (error) {
+    console.error('Tic-Tac-Toe leaderboard error:', error)
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to load the game leaderboard.',
+    })
+  }
+})
+
 router.get('/:roomId', requireAuth, async (req, res) => {
   try {
     const userId = res.locals.userId as string

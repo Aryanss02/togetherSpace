@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+﻿import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft, Copy, Crown, Users, Send, Gamepad2, Clapperboard, Search, Play,
@@ -117,6 +117,7 @@ export default function RoomPage() {
   const [messageText, setMessageText] = useState('')
   const [chatError, setChatError] = useState('')
   const [activeActivity, setActiveActivity] = useState<ActivityId>('games')
+  const [activityOpened, setActivityOpened] = useState(false)
   const [watchVideoId, setWatchVideoId] = useState('')
   const [watchError, setWatchError] = useState('')
   const [watchWorkspaceOpen, setWatchWorkspaceOpen] = useState(false)
@@ -153,12 +154,7 @@ export default function RoomPage() {
         }
 
         if (active) {
-          setActiveActivity(
-            isActivityId(data.room.activeActivity)
-              ? data.room.activeActivity
-              : 'games',
-          )
-          setRoom(data.room)
+setRoom(data.room)
           setWatchVideoId(data.room.watchVideoId ?? "")
         }
       } catch (err) {
@@ -205,6 +201,7 @@ export default function RoomPage() {
     socket.on('room:activity', (payload: { activity?: unknown }) => {
       if (isActivityId(payload?.activity)) {
         setActiveActivity(payload.activity)
+              setActivityOpened(true)
       }
     })
 
@@ -409,7 +406,6 @@ export default function RoomPage() {
           </div>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-bold">{room.name}</h1>
-            <p className="text-[11px] text-gray-500">{room.privacy.toLowerCase()} room ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â· {room.memberCount} members</p>
           </div>
         </div>
         <button onClick={() => void copyInvite()} className="flex shrink-0 items-center gap-2 rounded-xl border border-violet-400/20 bg-violet-500/10 px-3 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-500/20">
@@ -418,7 +414,7 @@ export default function RoomPage() {
       </header>
 
       <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 p-4 lg:grid-cols-[220px_minmax(0,1fr)_320px] lg:gap-5 lg:p-5">
-        <aside className="space-y-4">
+        <aside className="space-y-4 origin-top-left [zoom:0.7]">
           <section className="rounded-2xl border border-white/[0.07] bg-[#12121d] p-4">
             <p className="mb-3 text-[10px] font-bold uppercase tracking-[0.18em] text-gray-500">Your room</p>
             <div className="flex items-center gap-2 rounded-xl bg-violet-500/10 px-3 py-3 text-sm font-semibold text-violet-200">
@@ -464,7 +460,7 @@ export default function RoomPage() {
           </section>
         </aside>
 
-        <section className="min-w-0 space-y-4">
+        <section className="min-w-0 space-y-4 origin-top-left [zoom:0.7]">
           <div className="rounded-2xl border border-white/[0.07] bg-gradient-to-br from-[#1c1730] via-[#151321] to-[#12121d] p-5 sm:p-7">
             <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
               <Sparkles size={15} /> YOUR SHARED SPACE
@@ -512,7 +508,7 @@ export default function RoomPage() {
             </div>
           </section>
 
-          {activeActivity === 'watch' ? (
+          {activityOpened && (activeActivity === 'watch' ? (
             <section className="space-y-4 rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 sm:p-5">
               <div className="flex items-center gap-2 text-xs font-semibold text-pink-300">
                 <Clapperboard size={16} /> WATCH TOGETHER
@@ -650,10 +646,10 @@ export default function RoomPage() {
                 <Lock size={12} /> Activity integration coming next
               </div>
             </section>
-          )}
+          ))}
         </section>
 
-        <aside className="flex min-h-[480px] flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-[#12121d] lg:sticky lg:top-[88px] lg:h-[calc(100vh-108px)] lg:min-h-[500px]">
+        <aside className="flex h-[70dvh] min-h-[360px] max-h-[640px] flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-[#12121d] lg:sticky lg:top-[88px] lg:h-[calc(100vh-108px)] lg:min-h-[500px] lg:max-h-none">
           <div className="flex items-center justify-between border-b border-white/[0.07] px-4 py-4">
             <div>
               <div className="flex items-center gap-2">
@@ -667,7 +663,7 @@ export default function RoomPage() {
             </span>
           </div>
 
-          <div className="flex-1 space-y-4 overflow-y-auto p-4">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4">
             {messages.length === 0 ? (
               <div className="flex h-full min-h-[220px] flex-col items-center justify-center text-center">
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/5 text-gray-500">
@@ -737,6 +733,13 @@ export default function RoomPage() {
     </main>
   )
 }
+
+
+
+
+
+
+
 
 
 

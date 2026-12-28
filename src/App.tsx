@@ -13,15 +13,12 @@ import {
   Search,
   Bell,
   Video,
-  Music2,
-  Gamepad2,
   Clock3,
   ArrowUpRight,
   X,
   Sparkles,
   ChevronRight,
   Mic,
-  MonitorPlay,
 } from 'lucide-react'
 
 const navigation = [
@@ -243,9 +240,9 @@ function Dashboard() {
   }
 
   return (
-    <div className="min-h-screen bg-[#0b0b12] text-white">
-      <div className="mx-auto flex min-h-screen max-w-[1600px]">
-        <aside className="hidden w-[245px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0e0e17] px-5 py-7 lg:flex">
+    <div className="min-h-screen overflow-x-hidden bg-[#0b0b12] text-white">
+      <div className="mx-auto flex min-h-screen w-[125%] max-w-none origin-top-left scale-[0.8]">
+        <aside className="hidden h-[125vh] w-[245px] shrink-0 flex-col border-r border-white/[0.07] bg-[#0e0e17] px-5 py-7 lg:flex">
           <a href="#" className="mb-12 flex items-center gap-3 px-2">
             <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-violet-500 to-fuchsia-500 shadow-lg shadow-violet-500/20">
               <Sparkles size={21} />
@@ -290,7 +287,7 @@ function Dashboard() {
                 <span className="text-xs font-semibold text-gray-300">Personal space</span>
               </div>
               <p className="text-xs leading-5 text-gray-500">
-                Your rooms, memories and peopleÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Âall in one place.
+                Your rooms, memories, and favorite people â€” all in one place.
               </p>
             </div>
           </div>
@@ -387,38 +384,6 @@ function Dashboard() {
             </div>
           )}
 
-          <section className="mb-10">
-            <div className="mb-5 flex items-center justify-between">
-              <div>
-                <h2 className="text-lg font-bold">Jump right in</h2>
-                <p className="mt-1 text-xs text-gray-500">Pick how you want to spend time together.</p>
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-              {[
-                { title: 'Video hangout', subtitle: 'See your people', icon: Video, color: 'text-violet-300', bg: 'bg-violet-500/15' },
-                { title: 'Watch together', subtitle: 'Movies and videos', icon: MonitorPlay, color: 'text-pink-300', bg: 'bg-pink-500/15' },
-                { title: 'Play games', subtitle: 'A little friendly fun', icon: Gamepad2, color: 'text-cyan-300', bg: 'bg-cyan-500/15' },
-                { title: 'Listen together', subtitle: 'Share the vibe', icon: Music2, color: 'text-amber-300', bg: 'bg-amber-500/15' },
-              ].map(({ title, subtitle, icon: Icon, color, bg }) => (
-                <button
-                  key={title}
-                  onClick={() => setNotice(`${title} will be available as we build the room features.`)}
-                  className="group rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 text-left transition hover:-translate-y-0.5 hover:border-violet-400/30 hover:bg-[#171725] sm:p-5"
-                >
-                  <div className={`mb-5 flex h-10 w-10 items-center justify-center rounded-xl ${bg} ${color}`}>
-                    <Icon size={20} />
-                  </div>
-                  <p className="text-sm font-semibold">{title}</p>
-                  <div className="mt-1 flex items-center justify-between gap-1">
-                    <p className="text-xs text-gray-500">{subtitle}</p>
-                    <ArrowUpRight size={15} className="text-gray-600 transition group-hover:text-violet-300" />
-                  </div>
-                </button>
-              ))}
-            </div>
-          </section>
-
           <div className="grid gap-8 2xl:grid-cols-[minmax(0,1fr)_300px]">
             <section>
               <div className="mb-5 flex items-center justify-between">
@@ -447,7 +412,9 @@ function Dashboard() {
                         <h3 className="text-sm font-semibold">{room.name}</h3>
                         <span className="rounded-md bg-violet-400/10 px-2 py-0.5 text-[10px] font-semibold text-violet-300">{room.privacy}</span>
                       </div>
-                      <p className="mt-1 text-xs text-gray-500">{room.activity} · Hosted by {room.host}</p>
+                      <p className="mt-1 break-words text-xs text-gray-500">
+  {room.activity} Ãƒâ€šÃ‚Â· Hosted by {room.host}
+</p>
                       <div className="mt-3 flex items-center">
                         <div className="flex -space-x-2">
                           {room.initials.map((initial, index) => (
@@ -661,6 +628,8 @@ function App() {
 }
 
 export default App
+
+
 
 
 

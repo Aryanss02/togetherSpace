@@ -1,46 +1,166 @@
-﻿import { Server, type Socket } from 'socket.io'
+import { Server, type Socket } from 'socket.io'
+import { randomUUID } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { prisma } from './lib/prisma.js'
+import {
+  createRpsGameState,
+  parseRpsGameState,
+  serializeRpsGameState,
+  submitRpsChoice,
+  startNextRpsRound,
+  requestRpsRematch,
+  respondToRpsRematch,
+  type RpsGameState,
+  type RpsChoice,
+} from './lib/rpsGameState.js'
+import {
+  createConnectFourGameState,
+  parseConnectFourGameState,
+  serializeConnectFourGameState,
+  makeConnectFourMove,
+  requestConnectFourRematch,
+  type ConnectFourGameState,
+} from './lib/connectFourGameState.js'
 
-type TicTacToeState = {
-  board: (string | null)[]
-  players: { X: string | null; O: string | null }
-  currentTurn: 'X' | 'O'
-  status: 'waiting' | 'playing' | 'won' | 'draw'
-  winner: 'X' | 'O' | null
-  version?: number
-}
+import {
+  createChessGameState,
+  startChessMatch,
+  makeChessMove,
+  requestChessRematch,
+  requestChessRestart,
+  respondChessRestart,
+  parseChessGameState,
+  serializeChessGameState,
+  type ChessGameState,
+  type ChessMove,
+} from './lib/chessGameState.js'
+import {
+  createHangmanGameState,
+  parseHangmanGameState,
+  serializeHangmanGameState,
+  startHangmanMatch,
+  setHangmanWord,
+  guessHangmanLetter,
+  requestHangmanRematch,
+  respondHangmanRematch,
+  type HangmanGameState,
+} from './lib/hangmanGameState.js'
+import {
+  compareAndSetGameState,
+  createGameState,
+  getGameWinner,
+  parseGameState,
+  requestRematch,
+  respondToRematch,
+  startFirstMatch,
+  type TicTacToeState,
+} from './lib/gameState.js'
 
-function createGameState(): TicTacToeState {
-  return {
-    board: Array(9).fill(null),
-    players: { X: null, O: null },
-    currentTurn: 'X',
-    status: 'waiting',
-    winner: null,
-    version: 2,
-  }
-}
-
-function getGameWinner(board: (string | null)[]): string | null {
-  const lines = [
-    [0, 1, 2], [3, 4, 5], [6, 7, 8],
-    [0, 3, 6], [1, 4, 7], [2, 5, 8],
-    [0, 4, 8], [2, 4, 6],
-  ]
-
-  for (const [a, b, c] of lines) {
-    if (board[a] && board[a] === board[b] && board[a] === board[c]) {
-      return board[a]
-    }
-  }
-  return null
-}
 type AuthenticatedSocket = Socket & {
   data: { userId?: string }
 }
 
 export function registerSocketHandlers(io: Server) {
+  const lastReactionAt = new Map<string, number>()
+
+  const persistIfUnchanged = (
+    roomId: string,
+    previousValue: string | null,
+    nextState: TicTacToeState,
+    completedMatch?: {
+      id: string
+      xPlayerId: string
+      oPlayerId: string
+      winnerId: string | null
+    },
+  ) => prisma.$transaction(async (tx) => {
+    const committed = await compareAndSetGameState(
+      roomId,
+      previousValue,
+      nextState,
+      (update) => tx.room.updateMany(update),
+    )
+    if (!committed || !completedMatch) return committed
+
+    await tx.gameMatch.create({
+      data: { ...completedMatch, roomId },
+    })
+
+    const outcomes = [
+      { userId: completedMatch.xPlayerId, mark: 'X' as const },
+      { userId: completedMatch.oPlayerId, mark: 'O' as const },
+    ]
+
+    for (const player of outcomes) {
+      const won = nextState.winner === player.mark
+      const drew = nextState.status === 'draw'
+      const existing = await tx.gamePlayerStat.findUnique({
+        where: { roomId_userId: { roomId, userId: player.userId } },
+        select: { wins: true, totalMatches: true },
+      })
+      const wins = (existing?.wins ?? 0) + (won ? 1 : 0)
+      const totalMatches = (existing?.totalMatches ?? 0) + 1
+
+      await tx.gamePlayerStat.upsert({
+        where: { roomId_userId: { roomId, userId: player.userId } },
+        create: {
+          roomId,
+          userId: player.userId,
+          wins: won ? 1 : 0,
+          losses: !won && !drew ? 1 : 0,
+          draws: drew ? 1 : 0,
+          totalMatches: 1,
+          winRate: won ? 1 : 0,
+        },
+        update: {
+          wins: { increment: won ? 1 : 0 },
+          losses: { increment: !won && !drew ? 1 : 0 },
+          draws: { increment: drew ? 1 : 0 },
+          totalMatches: { increment: 1 },
+          winRate: wins / totalMatches,
+        },
+      })
+    }
+
+    return true
+  })
+
+  const emitGameSound = (
+    roomId: string,
+    matchId: string,
+    revision: number,
+    sound: 'move' | 'win' | 'draw' | 'rematch' | 'notification',
+  ) => {
+    io.to(roomId).emit('game:sound', {
+      eventId: `${matchId}:${revision}:${sound}`,
+      sound,
+    })
+  }
+
+  const loadOrInitializeGameState = async (roomId: string) => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { gameState: true },
+      })
+
+      if (!room) return null
+
+      const state = parseGameState(room.gameState)
+      if (state) return state
+
+      const initialState = createGameState()
+      const initialized = await persistIfUnchanged(
+        roomId,
+        room.gameState,
+        initialState,
+      )
+      if (initialized) return initialState
+    }
+
+    throw new Error('Game state changed repeatedly while initializing.')
+  }
+
   io.use((socket, next) => {
     const token = socket.handshake.auth?.token
     const secret = process.env.JWT_SECRET
@@ -112,7 +232,7 @@ export function registerSocketHandlers(io: Server) {
           socket.emit('room:watch:workspace', {
             isOpen: room.watchWorkspaceOpen,
           })
-          socket.emit('room:activity', {
+          socket.emit('room:activity:snapshot', {
             activity: room.activeActivity,
           })
           if (room.watchVideoId) {
@@ -128,24 +248,8 @@ export function registerSocketHandlers(io: Server) {
             updatedAt: room.watchUpdatedAt.getTime(),
           })
 
-          let gameState: TicTacToeState | null = null
-          if (room.gameState) {
-            try {
-              gameState = JSON.parse(room.gameState) as TicTacToeState
-            } catch {
-              gameState = null
-            }
-          }
-
-          if (!gameState || gameState.version !== 2) {
-            gameState = createGameState()
-            await prisma.room.update({
-              where: { id: roomId },
-              data: { gameState: JSON.stringify(gameState) },
-            })
-          }
-
-          socket.emit('game:state', gameState)
+          const gameState = await loadOrInitializeGameState(roomId)
+          if (gameState) socket.emit('game:state', gameState)
         }
       } catch (error) {
         console.error('Socket room join error:', error)
@@ -387,25 +491,8 @@ export function registerSocketHandlers(io: Server) {
           return
         }
 
-        const room = await prisma.room.findUnique({
-          where: { id: data.roomId },
-          select: { gameState: true },
-        })
-
-        if (!room) return
-
-        let state = room.gameState
-          ? JSON.parse(room.gameState) as TicTacToeState
-          : null
-
-        if (!state || state.version !== 2) {
-          await prisma.room.update({
-            where: { id: data.roomId },
-            data: { gameState: JSON.stringify(state) },
-          })
-        }
-
-        socket.emit('game:state', state)
+        const state = await loadOrInitializeGameState(data.roomId)
+        if (state) socket.emit('game:state', state)
       } catch (error) {
         console.error('Game sync error:', error)
         socket.emit('game:error', 'Unable to load the game.')
@@ -441,9 +528,7 @@ export function registerSocketHandlers(io: Server) {
         })
         if (!room) return
 
-        let state = room.gameState
-          ? JSON.parse(room.gameState) as TicTacToeState
-          : null
+        const state = parseGameState(room.gameState)
 
         if (!state || state.version !== 2) {
           socket.emit('game:error', 'Start a game before making a move.')
@@ -471,21 +556,48 @@ export function registerSocketHandlers(io: Server) {
 
         const winner = getGameWinner(board) as 'X' | 'O' | null
         const draw = !winner && board.every((cell) => cell !== null)
+        const completed = Boolean(winner || draw)
+        const matchId = completed ? state.matchId ?? randomUUID() : state.matchId
 
-        state = {
+        const nextState: TicTacToeState = {
           ...state,
           board,
           currentTurn: mark === 'X' ? 'O' : 'X',
           status: winner ? 'won' : draw ? 'draw' : 'playing',
           winner,
+          revision: state.revision + 1,
+          matchId,
+          rematch: null,
         }
 
-        await prisma.room.update({
-          where: { id: data.roomId },
-          data: { gameState: JSON.stringify(state) },
-        })
+        const completedMatch = completed &&
+          typeof state.players.X === 'string' &&
+          typeof state.players.O === 'string' &&
+          matchId
+          ? {
+              id: matchId,
+              xPlayerId: state.players.X,
+              oPlayerId: state.players.O,
+              winnerId: winner ? state.players[winner] : null,
+            }
+          : undefined
 
-        io.to(data.roomId).emit('game:state', state)
+        const committed = await persistIfUnchanged(
+          data.roomId,
+          room.gameState,
+          nextState,
+          completedMatch,
+        )
+
+        if (!committed) {
+          socket.emit('game:error', 'Game state changed. Please sync and try again.')
+          return
+        }
+
+        io.to(data.roomId).emit('game:state', nextState)
+        if (matchId) emitGameSound(data.roomId, matchId, nextState.revision, 'move')
+        if (winner && matchId) emitGameSound(data.roomId, matchId, nextState.revision, 'win')
+        if (draw && matchId) emitGameSound(data.roomId, matchId, nextState.revision, 'draw')
       } catch (error) {
         console.error('Game move error:', error)
         socket.emit('game:error', 'Unable to process that move.')
@@ -526,51 +638,206 @@ export function registerSocketHandlers(io: Server) {
           select: { gameState: true },
         })
 
-        let previousStarter: string | null = null
-        if (room?.gameState) {
-          try {
-            const previous = JSON.parse(room.gameState) as TicTacToeState
-            if (previous.status === 'playing') {
-              socket.emit('game:error', 'The current match is still in progress.')
-              return
-            }
-            previousStarter = previous.players?.X ?? null
-          } catch {
-            previousStarter = null
-          }
-        }
+        if (!room) return
 
+        const previous = parseGameState(room.gameState)
+        if (previous && previous.status !== 'waiting') {
+          socket.emit('game:error', 'Use the rematch request after a match ends.')
+          return
+        }
         const firstMember = members[0].userId
         const secondMember = members[1].userId
+        const state = startFirstMatch(previous, firstMember, secondMember, randomUUID())
 
-        const nextStarter = previousStarter === firstMember
-          ? secondMember
-          : firstMember
+        const committed = await persistIfUnchanged(
+          data.roomId,
+          room.gameState,
+          state,
+        )
 
-        const otherPlayer = nextStarter === firstMember
-          ? secondMember
-          : firstMember
-
-        const state: TicTacToeState = {
-          board: Array(9).fill(null),
-          version: 2,
-          players: { X: nextStarter, O: otherPlayer },
-          currentTurn: 'X',
-          status: 'playing',
-          winner: null,
+        if (!committed) {
+          socket.emit('game:error', 'Game state changed. Please sync and try again.')
+          return
         }
 
-        await prisma.room.update({
-          where: { id: data.roomId },
-          data: { gameState: JSON.stringify(state) },
-        })
-
         io.to(data.roomId).emit('game:state', state)
+        emitGameSound(data.roomId, state.matchId!, state.revision, 'notification')
       } catch (error) {
         console.error('Game start error:', error)
         socket.emit('game:error', 'Unable to start the game.')
       }
     })
+    socket.on('game:rematch:request', async (payload: unknown) => {
+      try {
+        if (!payload || typeof payload !== 'object') return
+        const data = payload as { roomId?: unknown }
+        if (typeof data.roomId !== 'string' || !socket.rooms.has(data.roomId)) {
+          socket.emit('game:error', 'Invalid game room.')
+          return
+        }
+
+        const membership = await prisma.roomMember.findUnique({
+          where: { userId_roomId: { userId, roomId: data.roomId } },
+        })
+        if (!membership) {
+          socket.emit('game:error', 'You are not a room member.')
+          return
+        }
+
+        const room = await prisma.room.findUnique({
+          where: { id: data.roomId },
+          select: { gameState: true },
+        })
+        if (!room) return
+
+        const previous = parseGameState(room.gameState)
+        if (!previous || !['won', 'draw'].includes(previous.status)) {
+          socket.emit('game:error', 'A rematch can be requested after a completed match.')
+          return
+        }
+        if (![previous.players.X, previous.players.O].includes(userId)) {
+          socket.emit('game:error', 'Only a player in the match can request a rematch.')
+          return
+        }
+        if (previous.rematch?.status === 'pending') {
+          socket.emit('game:error', 'A rematch request has already been made for this match.')
+          return
+        }
+
+        const matchId = previous.matchId ?? randomUUID()
+        const state = requestRematch(previous, userId, matchId)
+        if (!state) {
+          socket.emit('game:error', 'That rematch request is no longer available.')
+          return
+        }
+        const committed = await persistIfUnchanged(data.roomId, room.gameState, state)
+        if (!committed) {
+          socket.emit('game:error', 'Game state changed. Please sync and try again.')
+          return
+        }
+
+        io.to(data.roomId).emit('game:state', state)
+        emitGameSound(data.roomId, matchId, state.revision, 'rematch')
+      } catch (error) {
+        console.error('Rematch request error:', error)
+        socket.emit('game:error', 'Unable to request a rematch.')
+      }
+    })
+
+    socket.on('game:rematch:respond', async (payload: unknown) => {
+      try {
+        if (!payload || typeof payload !== 'object') return
+        const data = payload as {
+          roomId?: unknown
+          matchId?: unknown
+          accept?: unknown
+        }
+        if (
+          typeof data.roomId !== 'string' ||
+          typeof data.matchId !== 'string' ||
+          typeof data.accept !== 'boolean' ||
+          !socket.rooms.has(data.roomId)
+        ) {
+          socket.emit('game:error', 'Invalid rematch response.')
+          return
+        }
+
+        const membership = await prisma.roomMember.findUnique({
+          where: { userId_roomId: { userId, roomId: data.roomId } },
+        })
+        if (!membership) {
+          socket.emit('game:error', 'You are not a room member.')
+          return
+        }
+
+        const room = await prisma.room.findUnique({
+          where: { id: data.roomId },
+          select: { gameState: true },
+        })
+        if (!room) return
+
+        const previous = parseGameState(room.gameState)
+        if (
+          !previous ||
+          previous.matchId !== data.matchId ||
+          !previous.rematch ||
+          previous.rematch.status !== 'pending' ||
+          previous.rematch.requestedBy === userId ||
+          ![previous.players.X, previous.players.O].includes(userId)
+        ) {
+          socket.emit('game:error', 'That rematch request is no longer available.')
+          return
+        }
+
+        const state = respondToRematch(previous, userId, data.accept, randomUUID())
+        if (!state) {
+          socket.emit('game:error', 'That rematch request is no longer available.')
+          return
+        }
+
+        const committed = await persistIfUnchanged(data.roomId, room.gameState, state)
+        if (!committed) {
+          socket.emit('game:error', 'Game state changed. Please sync and try again.')
+          return
+        }
+
+        io.to(data.roomId).emit('game:state', state)
+        if (state.matchId) emitGameSound(data.roomId, state.matchId, state.revision, 'notification')
+      } catch (error) {
+        console.error('Rematch response error:', error)
+        socket.emit('game:error', 'Unable to respond to the rematch request.')
+      }
+    })
+
+    socket.on('game:reaction:send', async (payload: unknown) => {
+      try {
+        if (!payload || typeof payload !== 'object') return
+        const data = payload as { roomId?: unknown; emoji?: unknown }
+        const validEmojis = ['Ã°Å¸Ëœâ€š', 'Ã°Å¸â€Â¥', 'Ã¢ÂÂ¤Ã¯Â¸Â', 'Ã°Å¸ËœÅ½', 'Ã°Å¸â€˜Â', 'Ã°Å¸ËœÂ­']
+        if (
+          typeof data.roomId !== 'string' ||
+          typeof data.emoji !== 'string' ||
+          !validEmojis.includes(data.emoji) ||
+          !socket.rooms.has(data.roomId)
+        ) {
+          socket.emit('game:error', 'Invalid game reaction.')
+          return
+        }
+
+        const membership = await prisma.roomMember.findUnique({
+          where: { userId_roomId: { userId, roomId: data.roomId } },
+        })
+        if (!membership) {
+          socket.emit('game:error', 'You are not a room member.')
+          return
+        }
+
+        const key = `${data.roomId}:${userId}`
+        const now = Date.now()
+        const lastSentAt = lastReactionAt.get(key) ?? 0
+        if (now - lastSentAt < 800) {
+          socket.emit('game:error', 'Please wait before sending another reaction.')
+          return
+        }
+        lastReactionAt.set(key, now)
+        if (lastReactionAt.size > 5000) {
+          for (const [reactionKey, sentAt] of lastReactionAt) {
+            if (now - sentAt > 60_000) lastReactionAt.delete(reactionKey)
+          }
+        }
+
+        io.to(data.roomId).emit('game:reaction', {
+          id: randomUUID(),
+          userId,
+          emoji: data.emoji,
+          createdAt: now,
+        })
+      } catch (error) {
+        console.error('Game reaction error:', error)
+        socket.emit('game:error', 'Unable to send reaction.')
+      }
+    })
+
     socket.on('room:send', async (payload: unknown) => {
       try {
         if (!payload || typeof payload !== 'object') return
@@ -614,8 +881,993 @@ export function registerSocketHandlers(io: Server) {
         socket.emit('room:error', 'Message could not be sent.')
       }
     })
+
+// ================= ROCK PAPER SCISSORS =================
+
+  const emitRpsState = (roomId: string, state: RpsGameState) => {
+    const bothSubmitted = Boolean(state.choices.A && state.choices.B)
+
+    io.to(roomId).emit('rps:state', {
+      ...state,
+      choices: bothSubmitted
+        ? state.choices
+        : { A: null, B: null },
+      submitted: {
+        A: Boolean(state.choices.A),
+        B: Boolean(state.choices.B),
+      },
+    })
+  }
+
+  const saveRpsState = async (
+    roomId: string,
+    previous: string | null,
+    next: RpsGameState,
+  ) => {
+    const result = await prisma.room.updateMany({
+      where: { id: roomId, rpsGameState: previous },
+      data: { rpsGameState: serializeRpsGameState(next) },
+    })
+
+    return result.count === 1
+  }
+
+  const loadRpsState = async (roomId: string) => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { rpsGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      const existing = parseRpsGameState(room.rpsGameState)
+
+      if (existing) return existing
+
+      if (room.rpsGameState !== null) {
+        throw new Error('Stored RPS game state is invalid.')
+      }
+
+      const initial = createRpsGameState()
+
+      if (await saveRpsState(roomId, null, initial)) {
+        return initial
+      }
+    }
+
+    throw new Error('Unable to initialize RPS game.')
+  }
+
+  const mutateRpsState = async (
+    roomId: string,
+    mutate: (state: RpsGameState) => RpsGameState,
+  ) => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { rpsGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      const current = parseRpsGameState(room.rpsGameState)
+
+      if (!current) throw new Error('RPS game has not been initialized.')
+
+      const next = mutate(current)
+
+      if (await saveRpsState(roomId, room.rpsGameState, next)) {
+        emitRpsState(roomId, next)
+        return next
+      }
+    }
+
+    throw new Error('Game state changed. Please try again.')
+  }
+
+  const verifyRpsMembership = async (roomId: string) => {
+    const membership = await prisma.roomMember.findUnique({
+      where: { userId_roomId: { userId, roomId } },
+    })
+
+    if (!membership) {
+      throw new Error('You are not a member of this room.')
+    }
+  }
+
+  // ================= CONNECT FOUR STATE HELPERS =================
+
+  const emitConnectFourState = (roomId: string, state: ConnectFourGameState) => {
+    io.to(roomId).emit('connect4:state', state)
+  }
+
+  const saveConnectFourState = async (
+    roomId: string,
+    previous: string | null,
+    next: ConnectFourGameState,
+  ) => {
+    const result = await prisma.room.updateMany({
+      where: { id: roomId, connectFourGameState: previous },
+      data: { connectFourGameState: serializeConnectFourGameState(next) },
+    })
+
+    return result.count === 1
+  }
+
+  const loadConnectFourState = async (roomId: string) => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { connectFourGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      const existing = parseConnectFourGameState(room.connectFourGameState)
+
+      if (existing) return existing
+
+      if (room.connectFourGameState !== null) {
+        throw new Error('Stored Connect Four game state is invalid.')
+      }
+
+      const initial = createConnectFourGameState()
+
+      if (await saveConnectFourState(roomId, null, initial)) {
+        return initial
+      }
+    }
+
+    throw new Error('Unable to initialize Connect Four game.')
+  }
+
+  const mutateConnectFourState = async (
+    roomId: string,
+    mutate: (state: ConnectFourGameState) => ConnectFourGameState,
+  ) => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { connectFourGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      const current = parseConnectFourGameState(room.connectFourGameState)
+
+      if (!current) throw new Error('Connect Four game has not been initialized.')
+
+      const next = mutate(current)
+
+      if (await saveConnectFourState(roomId, room.connectFourGameState, next)) {
+        emitConnectFourState(roomId, next)
+        return next
+      }
+    }
+
+    throw new Error('Game state changed. Please try again.')
+  }
+
+  const verifyConnectFourMembership = async (roomId: string) => {
+    const membership = await prisma.roomMember.findUnique({
+      where: { userId_roomId: { userId, roomId } },
+    })
+
+    if (!membership) {
+      throw new Error('You are not a member of this room.')
+    }
+  }
+
+  // ================= CHESS STATE HELPERS =================
+
+  const emitChessState = (roomId: string, state: ChessGameState) => {
+    io.to(roomId).emit('chess:state', state)
+  }
+
+  const saveChessState = async (
+    roomId: string,
+    previous: string | null,
+    next: ChessGameState,
+  ) => {
+    const result = await prisma.room.updateMany({
+      where: { id: roomId, chessGameState: previous },
+      data: { chessGameState: serializeChessGameState(next) },
+    })
+    return result.count === 1
+  }
+
+  const loadChessState = async (roomId: string): Promise<ChessGameState> => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { chessGameState: true },
+      })
+      if (!room) throw new Error('Room not found.')
+
+      if (room.chessGameState) {
+        const parsed = parseChessGameState(room.chessGameState)
+        if (!parsed) throw new Error('Invalid stored Chess state.')
+        return parsed
+      }
+
+      const initial = createChessGameState()
+      if (await saveChessState(roomId, null, initial)) return initial
+    }
+    throw new Error('Could not initialize Chess state. Please retry.')
+  }
+
+  const mutateChessState = async (
+    roomId: string,
+    mutate: (state: ChessGameState) => ChessGameState,
+  ) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { chessGameState: true },
+      })
+      if (!room) throw new Error('Room not found.')
+
+      const parsed = room.chessGameState ? parseChessGameState(room.chessGameState) : null
+      if (room.chessGameState && !parsed) throw new Error('Invalid stored Chess state.')
+      const current: ChessGameState = parsed ?? createChessGameState()
+
+      const next = mutate(current)
+      if (await saveChessState(roomId, room.chessGameState, next)) {
+        emitChessState(roomId, next)
+        return next
+      }
+    }
+    throw new Error('Chess state changed. Please retry your move.')
+  }
+
+  const verifyChessMembership = async (roomId: string) => {
+    const membership = await prisma.roomMember.findUnique({
+      where: { userId_roomId: { userId, roomId } },
+      select: { userId: true },
+    })
+    if (!membership) throw new Error('You are not a member of this room.')
+  }
+
+  // ================= HANGMAN STATE HELPERS =================
+
+  const toPublicHangmanState = (state: HangmanGameState, viewerId: string) => {
+    const finished = state.status === 'won' || state.status === 'lost'
+    const canSeeWord = state.players.A === viewerId || finished
+    const word = state.word
+
+    return {
+      ...state,
+      word: canSeeWord ? word : null,
+      maskedWord: word
+        ? [...word].map(letter =>
+            canSeeWord || state.guessedLetters.includes(letter) ? letter : null,
+          )
+        : [],
+    }
+  }
+
+  const emitHangmanState = async (roomId: string, state: HangmanGameState) => {
+    const peers = await io.in(roomId).fetchSockets()
+
+    for (const peer of peers) {
+      const peerUserId = (peer.data as { userId?: string }).userId
+      if (peerUserId) {
+        peer.emit('hangman:state', toPublicHangmanState(state, peerUserId))
+      }
+    }
+  }
+
+  const saveHangmanState = async (
+    roomId: string,
+    previous: string | null,
+    next: HangmanGameState,
+  ) => {
+    const result = await prisma.room.updateMany({
+      where: { id: roomId, hangmanGameState: previous },
+      data: { hangmanGameState: serializeHangmanGameState(next) },
+    })
+    return result.count === 1
+  }
+
+  const loadHangmanState = async (roomId: string): Promise<HangmanGameState> => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { hangmanGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      if (room.hangmanGameState) {
+        const parsed = parseHangmanGameState(room.hangmanGameState)
+        if (!parsed) throw new Error('Invalid stored Hangman state.')
+        return parsed
+      }
+
+      const initial = createHangmanGameState()
+      if (await saveHangmanState(roomId, null, initial)) return initial
+    }
+
+    throw new Error('Could not initialize Hangman. Please retry.')
+  }
+
+  const mutateHangmanState = async (
+    roomId: string,
+    mutate: (state: HangmanGameState) => HangmanGameState,
+  ) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const room = await prisma.room.findUnique({
+        where: { id: roomId },
+        select: { hangmanGameState: true },
+      })
+
+      if (!room) throw new Error('Room not found.')
+
+      const parsed = room.hangmanGameState
+        ? parseHangmanGameState(room.hangmanGameState)
+        : null
+
+      if (room.hangmanGameState && !parsed) {
+        throw new Error('Invalid stored Hangman state.')
+      }
+
+      const current = parsed ?? createHangmanGameState()
+      const next = mutate(current)
+
+      if (await saveHangmanState(roomId, room.hangmanGameState, next)) {
+        await emitHangmanState(roomId, next)
+        return next
+      }
+    }
+
+    throw new Error('Hangman state changed. Please retry.')
+  }
+
+  const verifyHangmanMembership = async (roomId: string) => {
+    const membership = await prisma.roomMember.findUnique({
+      where: { userId_roomId: { userId, roomId } },
+      select: { userId: true },
+    })
+
+    if (!membership) throw new Error('You are not a member of this room.')
+  }
+
+  // ================= END HANGMAN STATE HELPERS =================
+  // ================= END CHESS STATE HELPERS =================
+  // ================= END CONNECT FOUR STATE HELPERS =================
+  socket.on('rps:sync', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+      await socket.join(data.roomId)
+
+      const state = await loadRpsState(data.roomId)
+      socket.emit('rps:state', {
+        ...state,
+        choices: state.choices.A && state.choices.B
+          ? state.choices
+          : { A: null, B: null },
+        submitted: {
+          A: Boolean(state.choices.A),
+          B: Boolean(state.choices.B),
+        },
+      })
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to sync game.',
+      )
+    }
+  })
+
+  socket.on('rps:start', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        opponentId?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        typeof data.opponentId !== 'string' ||
+        data.roomId.length > 100 ||
+        data.opponentId === userId
+      ) {
+        throw new Error('Invalid players or room.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+
+      const opponent = await prisma.roomMember.findUnique({
+        where: {
+          userId_roomId: {
+            userId: data.opponentId,
+            roomId: data.roomId,
+          },
+        },
+      })
+
+      if (!opponent) throw new Error('Opponent is not a member of this room.')
+
+      await loadRpsState(data.roomId)
+
+      await mutateRpsState(data.roomId, (state) => {
+        if (state.status !== 'waiting') {
+          throw new Error('A match is already active or finished.')
+        }
+
+        return {
+          ...createRpsGameState(userId, data.opponentId as string),
+          revision: state.revision + 1,
+        }
+      })
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to start match.',
+      )
+    }
+  })
+
+  socket.on('rps:choice', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        choice?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        !['rock', 'paper', 'scissors'].includes(data.choice as string)
+      ) {
+        throw new Error('Invalid room or choice.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+
+      await mutateRpsState(data.roomId, (state) =>
+        submitRpsChoice(state, userId, data.choice as RpsChoice),
+      )
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to submit choice.',
+      )
+    }
+  })
+
+  socket.on('rps:next-round', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string') {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+
+      await mutateRpsState(data.roomId, (state) => {
+        if (!Object.values(state.players).includes(userId)) {
+          throw new Error('You are not playing this match.')
+        }
+
+        return startNextRpsRound(state)
+      })
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to start next round.',
+      )
+    }
+  })
+
+  socket.on('rps:rematch:request', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string') {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+
+      await mutateRpsState(data.roomId, (state) =>
+        requestRpsRematch(state, userId),
+      )
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to request rematch.',
+      )
+    }
+  })
+
+  socket.on('rps:rematch:respond', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        accepted?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        typeof data.accepted !== 'boolean'
+      ) {
+        throw new Error('Invalid rematch response.')
+      }
+
+      await verifyRpsMembership(data.roomId)
+
+      await mutateRpsState(data.roomId, (state) =>
+        respondToRpsRematch(state, userId, data.accepted as boolean),
+      )
+    } catch (error) {
+      socket.emit(
+        'rps:error',
+        error instanceof Error ? error.message : 'Unable to respond to rematch.',
+      )
+    }
+  })
+
+  // ================= CONNECT FOUR EVENTS =================
+
+  socket.on('connect4:sync', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyConnectFourMembership(data.roomId)
+      await socket.join(data.roomId)
+
+      const state = await loadConnectFourState(data.roomId)
+      socket.emit('connect4:state', state)
+    } catch (error) {
+      socket.emit(
+        'connect4:error',
+        error instanceof Error ? error.message : 'Unable to sync Connect Four.',
+      )
+    }
+  })
+
+  socket.on('connect4:start', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        opponentId?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        typeof data.opponentId !== 'string' ||
+        data.opponentId === userId
+      ) {
+        throw new Error('Invalid players or room.')
+      }
+
+      await verifyConnectFourMembership(data.roomId)
+
+      const opponent = await prisma.roomMember.findUnique({
+        where: {
+          userId_roomId: {
+            userId: data.opponentId,
+            roomId: data.roomId,
+          },
+        },
+      })
+
+      if (!opponent) throw new Error('Opponent is not a member of this room.')
+
+      await loadConnectFourState(data.roomId)
+
+      await mutateConnectFourState(data.roomId, (state) => {
+        if (state.status !== 'waiting') {
+          throw new Error('A match is already active or finished.')
+        }
+
+        return {
+          ...createConnectFourGameState(),
+          players: {
+            A: userId,
+            B: data.opponentId as string,
+          },
+          status: 'playing',
+          revision: state.revision + 1,
+        }
+      })
+    } catch (error) {
+      socket.emit(
+        'connect4:error',
+        error instanceof Error ? error.message : 'Unable to start Connect Four.',
+      )
+    }
+  })
+
+  socket.on('connect4:move', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        column?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        typeof data.column !== 'number'
+      ) {
+        throw new Error('Invalid room or column.')
+      }
+
+      await verifyConnectFourMembership(data.roomId)
+
+      await mutateConnectFourState(data.roomId, (state) =>
+        makeConnectFourMove(state, userId, data.column as number),
+      )
+    } catch (error) {
+      socket.emit(
+        'connect4:error',
+        error instanceof Error ? error.message : 'Unable to make move.',
+      )
+    }
+  })
+
+  socket.on('connect4:rematch:request', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string') {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyConnectFourMembership(data.roomId)
+
+      await mutateConnectFourState(data.roomId, (state) =>
+        requestConnectFourRematch(state, userId),
+      )
+    } catch (error) {
+      socket.emit(
+        'connect4:error',
+        error instanceof Error ? error.message : 'Unable to request rematch.',
+      )
+    }
+  })
+
+  // ================= CHESS EVENTS =================
+
+  socket.on('chess:sync', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyChessMembership(data.roomId)
+      await socket.join(data.roomId)
+
+      const state = await loadChessState(data.roomId)
+      socket.emit('chess:state', state)
+    } catch (error) {
+      socket.emit(
+        'chess:error',
+        error instanceof Error ? error.message : 'Unable to sync Chess.',
+      )
+    }
+  })
+
+  socket.on('chess:start', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        opponentId?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        data.roomId.length > 100 ||
+        typeof data.opponentId !== 'string' ||
+        data.opponentId === userId
+      ) {
+        throw new Error('Invalid players or room.')
+      }
+
+      await verifyChessMembership(data.roomId)
+
+      const opponent = await prisma.roomMember.findUnique({
+        where: {
+          userId_roomId: {
+            userId: data.opponentId,
+            roomId: data.roomId,
+          },
+        },
+      })
+
+      if (!opponent) throw new Error('Opponent is not a member of this room.')
+
+      await loadChessState(data.roomId)
+
+      await mutateChessState(data.roomId, (state) =>
+        startChessMatch(state, userId, data.opponentId as string),
+      )
+    } catch (error) {
+      socket.emit(
+        'chess:error',
+        error instanceof Error ? error.message : 'Unable to start Chess.',
+      )
+    }
+  })
+
+  socket.on('chess:move', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        from?: unknown
+        to?: unknown
+        promotion?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' ||
+        data.roomId.length > 100 ||
+        typeof data.from !== 'string' ||
+        typeof data.to !== 'string' ||
+        (data.promotion !== undefined &&
+          !['q', 'r', 'b', 'n'].includes(data.promotion as string))
+      ) {
+        throw new Error('Invalid Chess move.')
+      }
+
+      await verifyChessMembership(data.roomId)
+
+      await mutateChessState(data.roomId, (state) =>
+        makeChessMove(state, userId, {
+          from: data.from as string,
+          to: data.to as string,
+          promotion: data.promotion as 'q' | 'r' | 'b' | 'n' | undefined,
+        }),
+      )
+    } catch (error) {
+      socket.emit(
+        'chess:error',
+        error instanceof Error ? error.message : 'Unable to make Chess move.',
+      )
+    }
+  })
+
+
+  socket.on('chess:restart:request', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown }
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyChessMembership(data.roomId)
+      await mutateChessState(data.roomId, state =>
+        requestChessRestart(state, userId),
+      )
+    } catch (error) {
+      socket.emit('chess:error', error instanceof Error ? error.message : 'Unable to request restart.')
+    }
+  })
+
+  socket.on('chess:restart:respond', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown; approved?: unknown }
+      if (
+        typeof data.roomId !== 'string' ||
+        data.roomId.length > 100 ||
+        typeof data.approved !== 'boolean'
+      ) {
+        throw new Error('Invalid restart response.')
+      }
+
+      await verifyChessMembership(data.roomId)
+      await mutateChessState(data.roomId, state =>
+        respondChessRestart(state, userId, data.approved as boolean),
+      )
+    } catch (error) {
+      socket.emit('chess:error', error instanceof Error ? error.message : 'Unable to respond to restart.')
+    }
+  })
+  socket.on('chess:rematch:request', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyChessMembership(data.roomId)
+
+      await mutateChessState(data.roomId, (state) =>
+        requestChessRematch(state, userId),
+      )
+    } catch (error) {
+      socket.emit(
+        'chess:error',
+        error instanceof Error ? error.message : 'Unable to request Chess rematch.',
+      )
+    }
+  })
+
+  // ================= HANGMAN EVENTS =================
+
+  socket.on('hangman:sync', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyHangmanMembership(data.roomId)
+      await socket.join(data.roomId)
+
+      const state = await loadHangmanState(data.roomId)
+      socket.emit('hangman:state', toPublicHangmanState(state, userId))
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to sync Hangman.')
+    }
+  })
+
+  socket.on('hangman:start', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown; opponentId?: unknown }
+
+      if (
+        typeof data.roomId !== 'string' || data.roomId.length > 100 ||
+        typeof data.opponentId !== 'string' || data.opponentId.length > 100 ||
+        data.opponentId === userId
+      ) throw new Error('Invalid players or room.')
+
+      await verifyHangmanMembership(data.roomId)
+
+      const opponent = await prisma.roomMember.findUnique({
+        where: {
+          userId_roomId: {
+            userId: data.opponentId,
+            roomId: data.roomId,
+          },
+        },
+        select: { userId: true },
+      })
+
+      if (!opponent) throw new Error('Opponent is not a member of this room.')
+
+      await loadHangmanState(data.roomId)
+      await mutateHangmanState(data.roomId, state =>
+        startHangmanMatch(state, userId, data.opponentId as string),
+      )
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to start Hangman.')
+    }
+  })
+
+  socket.on('hangman:word:set', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown; word?: unknown }
+
+      if (
+        typeof data.roomId !== 'string' || data.roomId.length > 100 ||
+        typeof data.word !== 'string' || data.word.length > 100
+      ) throw new Error('Invalid Hangman word.')
+
+      await verifyHangmanMembership(data.roomId)
+      await mutateHangmanState(data.roomId, state =>
+        setHangmanWord(state, userId, data.word as string),
+      )
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to set the word.')
+    }
+  })
+
+  socket.on('hangman:guess', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown; letter?: unknown }
+
+      if (
+        typeof data.roomId !== 'string' || data.roomId.length > 100 ||
+        typeof data.letter !== 'string' || data.letter.length > 10
+      ) throw new Error('Invalid Hangman guess.')
+
+      await verifyHangmanMembership(data.roomId)
+      await mutateHangmanState(data.roomId, state =>
+        guessHangmanLetter(state, userId, data.letter as string),
+      )
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to process guess.')
+    }
+  })
+
+  socket.on('hangman:rematch:request', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyHangmanMembership(data.roomId)
+      await mutateHangmanState(data.roomId, state =>
+        requestHangmanRematch(state, userId),
+      )
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to request rematch.')
+    }
+  })
+
+  socket.on('hangman:rematch:respond', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown; approved?: unknown }
+
+      if (
+        typeof data.roomId !== 'string' || data.roomId.length > 100 ||
+        typeof data.approved !== 'boolean'
+      ) throw new Error('Invalid rematch response.')
+
+      await verifyHangmanMembership(data.roomId)
+      await mutateHangmanState(data.roomId, state =>
+        respondHangmanRematch(state, userId, data.approved as boolean),
+      )
+    } catch (error) {
+      socket.emit('hangman:error', error instanceof Error ? error.message : 'Unable to respond to rematch.')
+    }
+  })
+
+  // ================= END HANGMAN EVENTS =================
+  // ================= END CHESS EVENTS =================
+  // ================= END CONNECT FOUR EVENTS =================
+  // ================= END ROCK PAPER SCISSORS =================
   })
 }
+
+
+
+
+
 
 
 
