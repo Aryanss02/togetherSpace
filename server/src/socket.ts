@@ -1,4 +1,4 @@
-import { Server, type Socket } from 'socket.io'
+﻿import { Server, type Socket } from 'socket.io'
 import { randomUUID } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { prisma } from './lib/prisma.js'
@@ -210,6 +210,11 @@ export function registerSocketHandlers(io: Server) {
 
         await socket.join(roomId)
 
+        const activeVoiceSockets = await io.in(`voice:${roomId}`).fetchSockets()
+        socket.emit('voice:presence', activeVoiceSockets.map(peer => ({
+          socketId: peer.id,
+          userId: peer.data.userId,
+        })))
         const messages = await prisma.message.findMany({
           where: { roomId },
           orderBy: { createdAt: 'asc' },
@@ -257,6 +262,135 @@ export function registerSocketHandlers(io: Server) {
       }
     })
 
+    // ================= VOICE ROOM SIGNALING =================
+
+    socket.on('voice:join', async (payload: unknown) => {
+      try {
+        console.log('[VOICE DEBUG] Join request:', {
+          socketId: socket.id,
+          userId,
+          roomId: (payload as { roomId?: unknown })?.roomId,
+        })
+        if (!payload || typeof payload !== 'object') return
+        const data = payload as { roomId?: unknown }
+
+        if (typeof data.roomId !== 'string' || data.roomId.length > 100) return
+
+        const membership = await prisma.roomMember.findUnique({
+          where: { userId_roomId: { userId, roomId: data.roomId } },
+          select: { userId: true },
+        })
+
+        if (!membership) {
+          socket.emit('voice:error', 'You are not a member of this room.')
+          return
+        }
+
+        const voiceRoom = `voice:${data.roomId}`
+        const existingSockets = await io.in(voiceRoom).fetchSockets()
+
+        console.log('[VOICE DEBUG] Existing participants:', {
+          voiceRoom,
+          currentSocket: socket.id,
+          existing: existingSockets.map(peer => ({
+            socketId: peer.id,
+            userId: peer.data.userId,
+          })),
+        })
+
+        await socket.join(voiceRoom)
+
+        const presence = (await io.in(voiceRoom).fetchSockets()).map(peer => ({
+          socketId: peer.id,
+          userId: peer.data.userId,
+        }))
+
+        io.to(data.roomId).emit('voice:presence', presence)
+
+        console.log('[VOICE DEBUG] Joined voice room:', {
+          socketId: socket.id,
+          rooms: [...socket.rooms],
+        })
+
+        socket.emit('voice:peers', existingSockets.map(peer => ({
+          socketId: peer.id,
+          userId: peer.data.userId,
+        })))
+
+        socket.to(voiceRoom).emit('voice:peer-joined', {
+          socketId: socket.id,
+          userId,
+        })
+      } catch (error) {
+        console.error('Voice join error:', error)
+        socket.emit('voice:error', 'Unable to join voice room.')
+      }
+    })
+
+    socket.on('voice:signal', async (payload: unknown) => {
+      try {
+        if (!payload || typeof payload !== 'object') return
+
+        const data = payload as {
+          roomId?: unknown
+          targetSocketId?: unknown
+          signalType?: unknown
+          signal?: unknown
+        }
+
+        if (
+          typeof data.roomId !== 'string' ||
+          data.roomId.length > 100 ||
+          typeof data.targetSocketId !== 'string' ||
+          data.targetSocketId.length > 100 ||
+          !['offer', 'answer', 'ice-candidate'].includes(data.signalType as string) ||
+          !data.signal ||
+          typeof data.signal !== 'object'
+        ) return
+
+        const voiceRoom = `voice:${data.roomId}`
+
+        if (!socket.rooms.has(voiceRoom)) return
+
+        const targetSockets = await io.in(voiceRoom).fetchSockets()
+        const targetExists = targetSockets.some(peer => peer.id === data.targetSocketId)
+
+        if (!targetExists) return
+
+        socket.to(data.targetSocketId).emit('voice:signal', {
+          fromSocketId: socket.id,
+          signalType: data.signalType,
+          signal: data.signal,
+        })
+      } catch (error) {
+        console.error('Voice signaling error:', error)
+      }
+    })
+
+    socket.on('voice:leave', (payload: unknown) => {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) return
+
+      const voiceRoom = `voice:${data.roomId}`
+      if (!socket.rooms.has(voiceRoom)) return
+
+      socket.to(voiceRoom).emit('voice:peer-left', {
+        socketId: socket.id,
+      })
+
+      socket.leave(voiceRoom)
+
+      void io.in(voiceRoom).fetchSockets().then(peers => {
+        io.to(data.roomId as string).emit('voice:presence', peers.map(peer => ({
+          socketId: peer.id,
+          userId: peer.data.userId,
+        })))
+      })
+    })
+
+    // ================= END VOICE ROOM SIGNALING =================
     socket.on('room:watch:workspace:set', async (payload: unknown) => {
       try {
         if (!payload || typeof payload !== 'object') return
@@ -793,7 +927,7 @@ export function registerSocketHandlers(io: Server) {
       try {
         if (!payload || typeof payload !== 'object') return
         const data = payload as { roomId?: unknown; emoji?: unknown }
-        const validEmojis = ['Ã°Å¸Ëœâ€š', 'Ã°Å¸â€Â¥', 'Ã¢ÂÂ¤Ã¯Â¸Â', 'Ã°Å¸ËœÅ½', 'Ã°Å¸â€˜Â', 'Ã°Å¸ËœÂ­']
+        const validEmojis = ['ÃƒÂ°Ã…Â¸Ã‹Å“Ã¢â‚¬Å¡', 'ÃƒÂ°Ã…Â¸Ã¢â‚¬ÂÃ‚Â¥', 'ÃƒÂ¢Ã‚ÂÃ‚Â¤ÃƒÂ¯Ã‚Â¸Ã‚Â', 'ÃƒÂ°Ã…Â¸Ã‹Å“Ã…Â½', 'ÃƒÂ°Ã…Â¸Ã¢â‚¬ËœÃ‚Â', 'ÃƒÂ°Ã…Â¸Ã‹Å“Ã‚Â­']
         if (
           typeof data.roomId !== 'string' ||
           typeof data.emoji !== 'string' ||
@@ -1857,12 +1991,38 @@ export function registerSocketHandlers(io: Server) {
     }
   })
 
+  socket.on('disconnecting', () => {
+    for (const room of socket.rooms) {
+      if (room.startsWith('voice:')) {
+        socket.to(room).emit('voice:peer-left', {
+          socketId: socket.id,
+        })
+
+        const roomId = room.slice('voice:'.length)
+        void io.in(room).fetchSockets().then(peers => {
+          io.to(roomId).emit('voice:presence', peers
+            .filter(peer => peer.id !== socket.id)
+            .map(peer => ({
+              socketId: peer.id,
+              userId: peer.data.userId,
+            })))
+        })
+      }
+    }
+  })
   // ================= END HANGMAN EVENTS =================
   // ================= END CHESS EVENTS =================
   // ================= END CONNECT FOUR EVENTS =================
   // ================= END ROCK PAPER SCISSORS =================
   })
 }
+
+
+
+
+
+
+
 
 
 

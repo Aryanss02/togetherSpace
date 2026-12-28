@@ -9,6 +9,7 @@ import { io, type Socket } from 'socket.io-client'
 import { apiFetch } from './services/api'
 import SyncedYouTubePlayer from './components/SyncedYouTubePlayer'
 import TicTacToeGame from './components/TicTacToeGame'
+import VoiceRoom from './components/VoiceRoom'
 
 type RoomDetails = {
   id: string
@@ -413,7 +414,7 @@ setRoom(data.room)
         </button>
       </header>
 
-      <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 p-4 lg:grid-cols-[220px_minmax(0,1fr)_320px] lg:gap-5 lg:p-5">
+      <div className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 p-4 lg:grid-cols-[300px_minmax(0,1fr)_360px] lg:gap-5 lg:p-5">
         <aside className="space-y-4 origin-top-left [zoom:0.7]">
           <section className="rounded-2xl border border-white/[0.07] bg-[#12121d] p-4">
             <p className="mb-3 text-[10px] font-bold uppercase tracking-[0.18em] text-gray-500">Your room</p>
@@ -452,6 +453,12 @@ setRoom(data.room)
             </button>
           </section>
 
+          <VoiceRoom
+            socket={roomSocket}
+            roomId={room.id}
+            members={room.members}
+          />
+
           <section className="hidden rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 lg:block">
             <div className="flex items-center gap-2 text-xs font-semibold text-gray-300">
               <Lock size={14} className="text-violet-300" /> Private space
@@ -472,6 +479,7 @@ setRoom(data.room)
               <span className="rounded-lg border border-white/10 bg-black/20 px-3 py-2">Hosted by {room.creator.name}</span>
             </div>
           </div>
+
 
           <section className="rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 sm:p-5">
             <div className="mb-4 flex items-center justify-between">
@@ -628,11 +636,14 @@ setRoom(data.room)
               userId={currentUserId}
               members={room.members}
             />
+          ) : activeActivity === 'voice' ? (
+            <section className="rounded-2xl border border-white/[0.07] bg-[#12121d] p-5 text-center">
+              <p className="text-sm text-gray-400">Your voice controls are available in the persistent panel above.</p>
+            </section>
           ) : (
             <section className="flex min-h-[310px] flex-col items-center justify-center rounded-2xl border border-white/[0.07] bg-[#12121d] p-6 text-center sm:min-h-[370px]">
               <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-violet-400/20 bg-violet-500/10 text-violet-300">
                 {activeActivity === 'music' && <Headphones size={30} />}
-                {activeActivity === 'voice' && <Mic size={30} />}
                 {activeActivity === 'video' && <Video size={30} />}
                 {activeActivity === 'screen' && <MonitorUp size={30} />}
               </div>
@@ -733,6 +744,14 @@ setRoom(data.room)
     </main>
   )
 }
+
+
+
+
+
+
+
+
 
 
 
