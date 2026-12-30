@@ -23,6 +23,7 @@ model User {
   name         String
   email        String   @unique
   passwordHash String
+  isGuest      Boolean  @default(false)
   avatar       String?
   bio          String?
   createdAt    DateTime @default(now())
@@ -39,7 +40,7 @@ model User {
 model Room {
   id          String       @id @default(uuid())
   name        String
-  inviteCode  String       @unique @default(uuid())
+  inviteCode  String       @unique
   privacy     RoomPrivacy  @default(PRIVATE)
   activeActivity String     @default("games")
   watchVideoId   String?
@@ -49,10 +50,14 @@ model Room {
   watchUpdatedAt DateTime @default(now())
   gameState      String?
   rpsGameState  String?
-  
+
   connectFourGameState String?
   chessGameState String?
   hangmanGameState String?
+  puzzleGameState String?
+  puzzleImageData String?
+  drawGuessGameState String?
+  blockBlastGameState String?
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
 
@@ -121,6 +126,3 @@ model GamePlayerStat {
   @@unique([roomId, userId])
   @@index([roomId, wins, winRate])
 }
-
-
-

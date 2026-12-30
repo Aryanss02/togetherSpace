@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft, Copy, Crown, Users, Send, Gamepad2, Clapperboard, Search, Play,
@@ -111,6 +111,7 @@ export default function RoomPage() {
   const { roomId } = useParams()
   const navigate = useNavigate()
   const [room, setRoom] = useState<RoomDetails | null>(null)
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
@@ -198,6 +199,20 @@ setRoom(data.room)
       setChatError('')
       socket.emit('room:join', room.id)
     })
+    socket.on('room:presence', (payload: unknown) => {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        onlineUserIds?: unknown
+      }
+
+      if (data.roomId !== room.id || !Array.isArray(data.onlineUserIds)) return
+
+      setOnlineUserIds(
+        data.onlineUserIds.filter((id): id is string => typeof id === 'string')
+      )
+    })
 
     socket.on('room:activity', (payload: { activity?: unknown }) => {
       if (isActivityId(payload?.activity)) {
@@ -209,6 +224,8 @@ setRoom(data.room)
     socket.on('room:watch:update', (payload: { videoId?: unknown }) => {
       if (typeof payload?.videoId === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(payload.videoId)) {
         setWatchVideoId(payload.videoId)
+        setWatchResults([])
+        setWatchQuery('')
         setWatchPlayback({
           isPlaying: false,
           currentTime: 0,
@@ -331,6 +348,8 @@ setRoom(data.room)
       roomId: room.id,
       videoId,
     })
+    setWatchResults([])
+    setWatchQuery('')
     setWatchError('')
   }
   function setWatchWorkspace(isOpen: boolean) {
@@ -438,11 +457,11 @@ setRoom(data.room)
                     {member.user.avatar
                       ? <img src={member.user.avatar} alt="" className="h-full w-full object-cover" />
                       : member.user.name.charAt(0).toUpperCase()}
-                    <span className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#12121d] bg-emerald-400" />
+                    <span className={`absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full border-2 border-[#12121d] ${onlineUserIds.includes(member.user.id) ? 'bg-emerald-400' : 'bg-gray-500'}`} />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-xs font-semibold">{member.user.name}{member.user.id === currentUserId ? ' (You)' : ''}</p>
-                    <p className="mt-0.5 text-[10px] text-gray-500">{member.role === 'OWNER' ? 'Room owner' : 'Member'}</p>
+                    <p className="mt-0.5 text-[10px] text-gray-500">{member.role === 'OWNER' ? 'Room owner' : 'Member'} · {onlineUserIds.includes(member.user.id) ? 'Online' : 'Offline'}</p>
                   </div>
                   {member.role === 'OWNER' && <Crown size={14} className="shrink-0 text-amber-400" />}
                 </div>
@@ -458,6 +477,22 @@ setRoom(data.room)
             roomId={room.id}
             members={room.members}
           />
+          {watchVideoId && (
+            <section className="space-y-3 rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                  <Radio size={15} />
+                  ROOM MUSIC & VIDEO
+                </div>
+                <span className="text-[10px] text-gray-500">Synced for everyone</span>
+              </div>
+              <div className="overflow-hidden rounded-xl border border-white/10 bg-black">
+                <div className="aspect-video">
+                  <SyncedYouTubePlayer videoId={watchVideoId} roomId={room.id} socketRef={socketRef} playback={watchPlayback} />
+                </div>
+              </div>
+            </section>
+          )}
 
           <section className="hidden rounded-2xl border border-white/[0.07] bg-[#12121d] p-4 lg:block">
             <div className="flex items-center gap-2 text-xs font-semibold text-gray-300">
@@ -576,17 +611,6 @@ setRoom(data.room)
 
                   {watchError && <p className="text-xs text-red-300">{watchError}</p>}
 
-                  {watchVideoId && (
-                    <div className="overflow-hidden rounded-xl border border-white/10 bg-black">
-                      <div className="aspect-video">
-                        <SyncedYouTubePlayer videoId={watchVideoId} roomId={room.id} socketRef={socketRef} playback={watchPlayback} />
-                      </div>
-                      <div className="px-3 py-3 text-xs text-emerald-300">
-                        <Radio size={13} className="mr-2 inline" />
-                        Video selected for this room
-                      </div>
-                    </div>
-                  )}
 
                   {watchResults.length > 0 && (
                     <div className="space-y-3">
@@ -744,24 +768,3 @@ setRoom(data.room)
     </main>
   )
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

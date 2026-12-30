@@ -124,3 +124,86 @@ test('winner detection recognizes rows and diagonals without changing draw behav
   assert.equal(getGameWinner(['O', null, 'X', null, 'O', 'X', 'X', null, 'O']), 'O')
   assert.equal(getGameWinner(['X', 'O', 'X', 'X', 'O', 'O', 'O', 'X', 'X']), null)
 })
+
+import {
+  createBlockBlastGameState,
+  parseBlockBlastGameState,
+  startBlockBlastGame,
+  placeBlockBlastPiece,
+} from '../dist/lib/blockBlastGameState.js'
+
+test('Block Blast creates and parses a valid shared board', () => {
+  const state = createBlockBlastGameState()
+
+  assert.equal(state.board.length, 64)
+  assert.equal(state.status, 'waiting')
+  assert.equal(state.score, 0)
+  assert.equal(parseBlockBlastGameState(JSON.stringify(state))?.matchId, state.matchId)
+  assert.equal(parseBlockBlastGameState('{'), null)
+})
+
+test('Block Blast starts a match with two players', () => {
+  const initial = createBlockBlastGameState()
+  const started = startBlockBlastGame(initial, 'player-a', 'player-b')
+
+  assert.equal(started.status, 'playing')
+  assert.deepEqual(started.players, { A: 'player-a', B: 'player-b' })
+  assert.equal(started.currentTurn, 'A')
+})
+
+test('Block Blast requires both pieces before changing turns', () => {
+  const state = {
+    ...createBlockBlastGameState(),
+    status: 'playing',
+    players: { A: 'player-a', B: 'player-b' },
+    pieces: [[[0, 0]], [[0, 0]]],
+  }
+
+  const first = placeBlockBlastPiece(state, 'player-a', 0, 0, 0)
+  assert.equal(first.state.currentTurn, 'A')
+  assert.deepEqual(first.state.usedPieces, [true, false])
+
+  const second = placeBlockBlastPiece(first.state, 'player-a', 1, 0, 1)
+  assert.equal(second.state.currentTurn, 'B')
+  assert.deepEqual(second.state.usedPieces, [false, false])
+})
+
+test('Block Blast clears a completed row and awards points', () => {
+  const board = Array(64).fill(null)
+  for (let col = 0; col < 7; col++) board[col] = 'B'
+
+  const state = {
+    ...createBlockBlastGameState(),
+    status: 'playing',
+    players: { A: 'player-a', B: 'player-b' },
+    board,
+    pieces: [[[0, 0]], [[0, 0]]],
+  }
+
+  const result = placeBlockBlastPiece(state, 'player-a', 0, 0, 7)
+
+  assert.equal(result.clearedLines, 1)
+  assert.equal(result.boardCleared, true)
+  assert.ok(result.state.board.slice(0, 8).every(cell => cell === null))
+  assert.equal(result.state.score, 11)
+})
+
+test('Block Blast rejects occupied cells and out-of-turn moves', () => {
+  const state = {
+    ...createBlockBlastGameState(),
+    status: 'playing',
+    players: { A: 'player-a', B: 'player-b' },
+    board: ['B', ...Array(63).fill(null)],
+    pieces: [[[0, 0]], [[0, 0]]],
+  }
+
+  assert.throws(
+    () => placeBlockBlastPiece(state, 'player-a', 0, 0, 0),
+    /cannot be placed/,
+  )
+
+  assert.throws(
+    () => placeBlockBlastPiece(state, 'player-b', 0, 1, 1),
+    /not your turn/,
+  )
+})

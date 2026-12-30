@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-export type GameSound = 'move' | 'win' | 'draw' | 'rematch' | 'notification'
+export type GameSound = 'move' | 'win' | 'draw' | 'rematch' | 'notification' | 'snap' | 'correct' | 'countdown'
 
 const storageKey = 'togetherspace_game_muted'
 
@@ -34,6 +34,9 @@ export function useGameSounds() {
       draw: [392, 330],
       rematch: [740, 988],
       notification: [660, 880],
+      correct: [660, 880, 1046],
+      countdown: [440],
+      snap: [880, 660],
     }
 
     const playNotes = () => {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
-  ArrowLeft, Gamepad2, Grid3X3, Hand, Crown, Lightbulb,
+  ArrowLeft, Gamepad2, Grid3X3, Hand, Crown, Lightbulb, Pencil,
   Trophy, Users, Lock, Sparkles, Medal, Volume2, VolumeX,
 } from 'lucide-react'
 import type { Socket } from 'socket.io-client'
@@ -11,6 +11,9 @@ import RockPaperScissorsGame from './RockPaperScissorsGame'
 import ConnectFourGame from './ConnectFourGame'
 import ChessGame from './ChessGame'
 import HangmanGame from './HangmanGame'
+import ImagePuzzleGame from './ImagePuzzleGame'
+import DrawGuessGame from './DrawGuessGame'
+import BlockBlastGame from './BlockBlastGame'
 
 type GameState = {
   board: (string | null)[]
@@ -66,6 +69,9 @@ const games = [
   { id: 'connect4', name: 'Connect Four', description: 'Connect four pieces before your opponent.', players: '2 Players', icon: Gamepad2, available: true },
   { id: 'chess', name: 'Chess', description: 'A classic strategy match.', players: '2 Players', icon: Crown, available: true },
   { id: 'hangman', name: 'Hangman', description: 'Guess the secret word before attempts run out.', players: '2 Players', icon: Lightbulb, available: true },
+  { id: 'imagePuzzle', name: 'Together Puzzle', description: 'Solve a shared image puzzle together.', players: '2 Players', icon: Grid3X3, available: true },
+  { id: 'blockBlast', name: 'Block Blast', description: 'Build together on one shared board. Clear rows and columns.', players: '2 Players', icon: Grid3X3, available: true },
+  { id: 'drawGuess', name: 'Draw & Guess', description: 'Draw a secret word while your friends race to guess it.', players: '2–6 Players', icon: Pencil, available: true },
 ]
 
 export default function TicTacToeGame({ socket, roomId, userId, members }: Props) {
@@ -118,7 +124,7 @@ export default function TicTacToeGame({ socket, roomId, userId, members }: Props
 
     const handleError = (message: string) => setError(message)
     const handleSound = (payload: { eventId?: unknown; sound?: unknown }) => {
-      const sounds: GameSound[] = ['move', 'win', 'draw', 'rematch', 'notification']
+      const sounds: GameSound[] = ['move', 'win', 'draw', 'rematch', 'notification', 'correct', 'countdown']
       if (
         typeof payload.eventId !== 'string' ||
         typeof payload.sound !== 'string' ||
@@ -346,6 +352,48 @@ export default function TicTacToeGame({ socket, roomId, userId, members }: Props
     )
   }
 
+  if (selectedGame === 'blockBlast') {
+    return (
+      <BlockBlastGame
+        socket={socket}
+        roomId={roomId}
+        userId={userId}
+        members={members}
+        muted={muted}
+        play={play}
+        toggleMuted={toggleMuted}
+        onBack={() => setSelectedGame(null)}
+      />
+    )
+  }
+  if (selectedGame === 'drawGuess') {
+    return (
+      <DrawGuessGame
+        socket={socket}
+        roomId={roomId}
+        userId={userId}
+        members={members}
+        muted={muted}
+        play={play}
+        toggleMuted={toggleMuted}
+        onBack={() => setSelectedGame(null)}
+      />
+    )
+  }
+  if (selectedGame === 'imagePuzzle') {
+    return (
+      <ImagePuzzleGame
+        socket={socket}
+        roomId={roomId}
+        userId={userId}
+        members={members}
+        muted={muted}
+        play={play}
+        toggleMuted={toggleMuted}
+        onBack={() => setSelectedGame(null)}
+      />
+    )
+  }
   if (selectedGame === 'connect4') {
     return (
       <ConnectFourGame

@@ -1,9 +1,25 @@
-import { Router } from 'express'
+import { Router, type Request, type Response, type NextFunction } from 'express'
+import { randomInt } from 'node:crypto'
 import { z } from 'zod'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 
 const router = Router()
+async function generateInviteCode(): Promise<string> {
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const code = String(randomInt(100000, 1000000))
+
+    const existing = await prisma.room.findUnique({
+      where: { inviteCode: code },
+      select: { id: true },
+    })
+
+    if (!existing) return code
+  }
+
+  throw new Error('Unable to generate a unique room invite code')
+}
+
 
 const createRoomSchema = z.object({
   name: z.string().trim().min(2).max(60),
@@ -11,7 +27,7 @@ const createRoomSchema = z.object({
 })
 
 const joinRoomSchema = z.object({
-  inviteCode: z.string().trim().min(1).max(100),
+  inviteCode: z.string().trim().regex(/^\d{6}$/, 'Invite code must be exactly 6 digits'),
 })
 
 // Create a room. Its creator automatically becomes OWNER.
@@ -31,6 +47,7 @@ router.post('/', requireAuth, async (req, res) => {
 
     const room = await prisma.room.create({
       data: {
+        inviteCode: await generateInviteCode(),
         name: validation.data.name,
         privacy: validation.data.privacy ?? 'PRIVATE',
         creatorId: userId,
@@ -127,6 +144,48 @@ router.get('/', requireAuth, async (_req, res) => {
 
 
 
+
+// Discover public rooms that the current user has not joined.
+router.get('/discover', requireAuth, async (_req, res) => {
+  try {
+    const userId = res.locals.userId as string
+
+    const rooms = await prisma.room.findMany({
+      where: {
+        privacy: 'PUBLIC',
+        members: { none: { userId } },
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: 30,
+      select: {
+        id: true,
+        name: true,
+        privacy: true,
+        createdAt: true,
+        creator: {
+          select: { id: true, name: true },
+        },
+        _count: {
+          select: { members: true },
+        },
+      },
+    })
+
+    return res.status(200).json({
+      success: true,
+      rooms: rooms.map((room) => ({
+        ...room,
+        memberCount: room._count.members,
+      })),
+    })
+  } catch (error) {
+    console.error('Discover rooms error:', error)
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to discover public rooms',
+    })
+  }
+})
 // Search public YouTube videos. Only room members can search.
 router.get('/:roomId/youtube/search', requireAuth, async (req, res) => {
   const roomId = String(req.params.roomId)
@@ -342,8 +401,116 @@ router.get('/:roomId', requireAuth, async (req, res) => {
     })
   }
 })
+// Invite-code guessing protection: 10 attempts per IP per 10 minutes.
+const joinAttempts = new Map<string, { count: number; resetAt: number }>()
+
+function inviteJoinRateLimit(req: Request, res: Response, next: NextFunction) {
+  const now = Date.now()
+  const ip = req.ip || req.socket.remoteAddress || 'unknown'
+  const entry = joinAttempts.get(ip)
+
+  if (!entry || now >= entry.resetAt) {
+    if (joinAttempts.size > 5000) {
+      for (const [key, value] of joinAttempts) {
+        if (now >= value.resetAt) joinAttempts.delete(key)
+      }
+    }
+
+    if (joinAttempts.size >= 10000 && !joinAttempts.has(ip)) {
+      return res.status(503).json({
+        success: false,
+        message: 'Room joining is temporarily unavailable. Try again later.',
+      })
+    }
+
+    joinAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 })
+    return next()
+  }
+
+  if (entry.count >= 10) {
+    const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000))
+    res.setHeader('Retry-After', String(retryAfter))
+
+    return res.status(429).json({
+      success: false,
+      message: 'Too many join attempts. Please try again later.',
+    })
+  }
+
+  entry.count++
+  return next()
+}
+
+// Join a public room by its internal room ID.
+router.post('/join-public', requireAuth, inviteJoinRateLimit, async (req, res) => {
+  const validation = z.object({
+    roomId: z.string().uuid(),
+  }).safeParse(req.body)
+
+  if (!validation.success) {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid room ID is required',
+    })
+  }
+
+  try {
+    const userId = res.locals.userId as string
+
+    const room = await prisma.room.findUnique({
+      where: { id: validation.data.roomId },
+      select: {
+        id: true,
+        name: true,
+        privacy: true,
+      },
+    })
+
+    if (!room || room.privacy !== 'PUBLIC') {
+      return res.status(404).json({
+        success: false,
+        message: 'Public room not found',
+      })
+    }
+
+    const membership = await prisma.roomMember.upsert({
+      where: {
+        userId_roomId: {
+          userId,
+          roomId: room.id,
+        },
+      },
+      create: {
+        userId,
+        roomId: room.id,
+        role: 'MEMBER',
+      },
+      update: {},
+      select: {
+        role: true,
+        joinedAt: true,
+      },
+    })
+
+    return res.status(200).json({
+      success: true,
+      message: 'Joined public room successfully',
+      room: {
+        ...room,
+        role: membership.role,
+        joinedAt: membership.joinedAt,
+      },
+    })
+  } catch (error) {
+    console.error('Join public room error:', error)
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to join public room',
+    })
+  }
+})
 // Join a room using its invite code.
-router.post('/join', requireAuth, async (req, res) => {
+router.post('/join', requireAuth, inviteJoinRateLimit, async (req, res) => {
   const validation = joinRoomSchema.safeParse(req.body)
 
   if (!validation.success) {
@@ -424,7 +591,3 @@ router.post('/join', requireAuth, async (req, res) => {
 })
 
 export default router
-
-
-
-

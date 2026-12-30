@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { randomBytes, randomUUID } from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { z } from 'zod'
@@ -134,6 +135,41 @@ router.post('/login', async (req, res) => {
 })
 
 
+
+// Guest session
+const guestSchema = z.object({
+  name: z.string().trim().min(2).max(40),
+})
+
+router.post('/guest', async (req, res) => {
+  const validation = guestSchema.safeParse(req.body)
+
+  if (!validation.success) {
+    return res.status(400).json({ success: false, message: 'Guest name must be between 2 and 40 characters' })
+  }
+
+  try {
+    const user = await prisma.user.create({
+      data: {
+        name: validation.data.name,
+        email: `guest-${randomUUID()}@guest.togetherspace.local`,
+        passwordHash: randomBytes(32).toString('hex'),
+        isGuest: true,
+      },
+      select: { id: true, name: true, isGuest: true },
+    })
+
+    return res.status(201).json({
+      success: true,
+      message: 'Guest session created',
+      token: createToken(user.id),
+      user,
+    })
+  } catch (error) {
+    console.error('Guest session error:', error)
+    return res.status(500).json({ success: false, message: 'Unable to create guest session' })
+  }
+})
 router.get('/me', requireAuth, async (_req, res) => {
   try {
     const user = await prisma.user.findUnique({
