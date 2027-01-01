@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+﻿import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft, Play, Volume2, VolumeX, RotateCcw,
   Trophy, Users, Grid3X3, Sparkles,
@@ -229,7 +229,9 @@ export default function BlockBlastGame({
       }
     }
     socket.on('blockblast:sound', handleSound)
-    return () => socket.off('blockblast:sound', handleSound)
+    return () => {
+      socket.off('blockblast:sound', handleSound)
+    }
   }, [socket, muted, play])
 
   useEffect(() => () => {
@@ -413,7 +415,7 @@ export default function BlockBlastGame({
             </div>
 
             <div className="mt-5">
-              <p className="mb-3 text-center text-sm font-semibold text-gray-300">Your pieces <span className="font-normal text-gray-500">· drag and drop</span></p>
+              <p className="mb-3 text-center text-sm font-semibold text-gray-300">Your pieces <span className="font-normal text-gray-500">Â· drag and drop</span></p>
               <div className="flex flex-wrap justify-center gap-4">
                 {game.pieces.map((piece, pieceIndex) => {
                   const used = game.usedPieces[pieceIndex]
@@ -430,7 +432,7 @@ export default function BlockBlastGame({
                           : 'cursor-grab border-white/10 bg-white/[0.04] hover:-translate-y-1 hover:border-violet-300/60 hover:bg-violet-500/10 active:cursor-grabbing'
                     }`}>
                     {renderPiece(piece, activePlayer, 'clamp(17px, 4vw, 27px)', '4px')}
-                    <p className="mt-3 text-xs font-semibold text-gray-300">Piece {pieceIndex + 1} {used ? '✓' : ''}</p>
+                    <p className="mt-3 text-xs font-semibold text-gray-300">Piece {pieceIndex + 1} {used ? 'âœ“' : ''}</p>
                   </button>
                 })}
               </div>
