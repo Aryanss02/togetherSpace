@@ -64,6 +64,8 @@ export default function DrawGuessGame({
   const activeStrokeRef = useRef<Point[] | null>(null)
   const activeStrokeIdRef = useRef<string | null>(null)
   const remoteStrokePointsRef = useRef(new Map<string, Point>())
+  const pendingLivePointsRef = useRef<Point[]>([])
+  const liveFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const currentPlayer = game?.players[game.currentTurnIndex]
   const isDrawer = currentPlayer?.userId === userId
@@ -88,14 +90,15 @@ export default function DrawGuessGame({
 
     const handleLiveStroke = (data: {
       strokeId: string
-      point: Point
+      points?: Point[]
+      point?: Point
       color: string
       width: number
       mode: 'draw' | 'erase'
     }) => {
-      const canvas = canvasRef.current
-      const ctx = canvas?.getContext('2d')
-      if (!ctx || !data?.strokeId || !data.point) return
+      const ctx = canvasRef.current?.getContext('2d')
+      const points = data.points ?? (data.point ? [data.point] : [])
+      if (!ctx || !data?.strokeId || !points.length) return
 
       ctx.globalCompositeOperation = data.mode === 'erase' ? 'destination-out' : 'source-over'
       ctx.strokeStyle = data.color
@@ -104,19 +107,21 @@ export default function DrawGuessGame({
       ctx.lineCap = 'round'
       ctx.lineJoin = 'round'
 
-      const previous = remoteStrokePointsRef.current.get(data.strokeId)
-      ctx.beginPath()
-
-      if (previous) {
-        ctx.moveTo(previous.x * CANVAS_WIDTH, previous.y * CANVAS_HEIGHT)
-        ctx.lineTo(data.point.x * CANVAS_WIDTH, data.point.y * CANVAS_HEIGHT)
-        ctx.stroke()
-      } else {
-        ctx.arc(data.point.x * CANVAS_WIDTH, data.point.y * CANVAS_HEIGHT, data.width / 2, 0, Math.PI * 2)
-        ctx.fill()
+      let previous = remoteStrokePointsRef.current.get(data.strokeId)
+      for (const point of points) {
+        ctx.beginPath()
+        if (previous) {
+          ctx.moveTo(previous.x * CANVAS_WIDTH, previous.y * CANVAS_HEIGHT)
+          ctx.lineTo(point.x * CANVAS_WIDTH, point.y * CANVAS_HEIGHT)
+          ctx.stroke()
+        } else {
+          ctx.arc(point.x * CANVAS_WIDTH, point.y * CANVAS_HEIGHT, data.width / 2, 0, Math.PI * 2)
+          ctx.fill()
+        }
+        previous = point
       }
 
-      remoteStrokePointsRef.current.set(data.strokeId, data.point)
+      if (previous) remoteStrokePointsRef.current.set(data.strokeId, previous)
       ctx.globalCompositeOperation = 'source-over'
     }
 
@@ -185,6 +190,24 @@ export default function DrawGuessGame({
     }
   }
 
+  const flushLivePoints = () => {
+    const points = pendingLivePointsRef.current
+    const strokeId = activeStrokeIdRef.current
+    if (liveFlushTimerRef.current !== null) {
+      clearTimeout(liveFlushTimerRef.current)
+      liveFlushTimerRef.current = null
+    }
+    if (!points.length || !socket || !strokeId) return
+
+    pendingLivePointsRef.current = []
+    socket.emit('drawguess:stroke:live', {
+      roomId, strokeId, points,
+      color,
+      width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
+      mode: tool,
+    })
+  }
+
   const startDrawing = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!isDrawer || game?.status !== 'drawing') return
 
@@ -193,17 +216,10 @@ export default function DrawGuessGame({
 
     const point = getPoint(event)
     activeStrokeRef.current = [point]
+    pendingLivePointsRef.current = [point]
     const strokeId = crypto.randomUUID()
     activeStrokeIdRef.current = strokeId
 
-    socket?.emit('drawguess:stroke:live', {
-      roomId,
-      strokeId,
-      point,
-      color,
-      width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
-      mode: tool,
-    })
 
     // Render immediately, including a tap without pointer movement.
     const context = canvasRef.current?.getContext('2d')
@@ -253,15 +269,11 @@ export default function DrawGuessGame({
       const previous = points[points.length - 1]
       points.push(next)
 
-      if (socket && activeStrokeIdRef.current) {
-        socket.emit('drawguess:stroke:live', {
-          roomId,
-          strokeId: activeStrokeIdRef.current,
-          point: next,
-          color,
-          width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
-          mode: tool,
-        })
+      pendingLivePointsRef.current.push(next)
+      if (pendingLivePointsRef.current.length >= 24) {
+        flushLivePoints()
+      } else if (liveFlushTimerRef.current === null) {
+        liveFlushTimerRef.current = setTimeout(flushLivePoints, 30)
       }
 
       context.globalCompositeOperation =
@@ -281,6 +293,7 @@ export default function DrawGuessGame({
 
   const finishDrawing = () => {
     const points = activeStrokeRef.current
+    flushLivePoints()
     activeStrokeRef.current = null
     activeStrokeIdRef.current = null
 
@@ -369,7 +382,12 @@ export default function DrawGuessGame({
           )}
 
           {game?.status === 'drawing' && isDrawer && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="space-y-3">
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2 text-center">
+                <span className="mr-2 text-xs uppercase tracking-wider text-emerald-300">Your word</span>
+                <span className="text-lg font-bold tracking-wide text-emerald-100">{game.secretWord ?? '—'}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
               {COLORS.map(item => (
                 <button key={item} onClick={() => setColor(item)} aria-label={`Select ${item}`} className={`h-7 w-7 rounded-full border-2 ${color === item ? 'border-white' : 'border-white/20'}`} style={{ backgroundColor: item }} />
               ))}
@@ -377,6 +395,15 @@ export default function DrawGuessGame({
                             <button onClick={() => setTool('draw')} title="Pencil" aria-pressed={tool === 'draw'} className={`rounded-lg p-2 ${tool === 'draw' ? 'bg-violet-600' : 'bg-white/10 hover:bg-white/20'}`}><Pencil size={17} /></button>
               <button onClick={() => setTool('erase')} title="Eraser" aria-pressed={tool === 'erase'} className={`rounded-lg p-2 ${tool === 'erase' ? 'bg-violet-600' : 'bg-white/10 hover:bg-white/20'}`}><Eraser size={17} /></button>
               <span className="text-xs text-gray-400"><Pencil size={13} className="mr-1 inline" /> Drawing tools</span>
+              <button
+                onClick={() => socket?.emit('drawguess:undo', { roomId })}
+                disabled={!game.strokes.length}
+                title="Undo last stroke"
+                className="inline-flex items-center gap-2 rounded-lg bg-white/10 px-3 py-2 text-sm hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <RotateCcw size={16} /> Undo
+              </button>
+              </div>
             </div>
           )}
 

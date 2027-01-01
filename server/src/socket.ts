@@ -63,6 +63,7 @@ import {
   startDrawGuessGame,
   selectDrawGuessWord,
   addDrawGuessStroke,
+  undoLastDrawGuessStroke,
   guessDrawGuessWord,
   expireDrawGuessTurn,
   revealDrawGuessHint,
@@ -227,7 +228,10 @@ export function registerSocketHandlers(io: Server) {
     const userId = socket.data.userId
 
     // Live drawing authorization cache, scoped to this socket.
-    const authorizedDrawGuessStrokes = new Map<string, number>()
+    const authorizedDrawGuessStrokes = new Map<
+      string,
+      { validatedAt: number; pending?: Promise<boolean> }
+    >()
 
     if (!userId) {
       socket.disconnect(true)
@@ -1683,10 +1687,10 @@ export function registerSocketHandlers(io: Server) {
       void revealHint()
     }, hint60Delay)
 
-    // Reveal the second letter at 90 seconds.
+    // Reveal the second letter at 90 seconds elapsed (30 seconds remaining).
     const hint90Delay = Math.max(
       0,
-      state.deadline - Date.now() - 90_000,
+      state.deadline - Date.now() - 30_000,
     )
 
     timer.hint90 = setTimeout(() => {
@@ -2439,6 +2443,7 @@ export function registerSocketHandlers(io: Server) {
       const data = payload as {
         roomId?: unknown
         strokeId?: unknown
+        points?: unknown
         point?: unknown
         color?: unknown
         width?: unknown
@@ -2448,7 +2453,6 @@ export function registerSocketHandlers(io: Server) {
       if (
         typeof data.roomId !== 'string' || data.roomId.length > 100 ||
         typeof data.strokeId !== 'string' || data.strokeId.length > 80 ||
-        !data.point || typeof data.point !== 'object' ||
         typeof data.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(data.color) ||
         typeof data.width !== 'number' || !Number.isFinite(data.width) ||
         data.width < 1 || data.width > 30 ||
@@ -2457,45 +2461,77 @@ export function registerSocketHandlers(io: Server) {
         throw new Error('Invalid live drawing data.')
       }
 
-      const point = data.point as { x?: unknown; y?: unknown }
+      const points = Array.isArray(data.points)
+        ? data.points
+        : data.point ? [data.point] : []
 
-      if (
-        typeof point.x !== 'number' || !Number.isFinite(point.x) ||
-        typeof point.y !== 'number' || !Number.isFinite(point.y) ||
-        point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1
-      ) {
-        throw new Error('Invalid drawing point.')
+      if (!points.length || points.length > 64) {
+        throw new Error('Invalid drawing batch.')
+      }
+
+      for (const value of points) {
+        if (!value || typeof value !== 'object') {
+          throw new Error('Invalid drawing point.')
+        }
+
+        const point = value as { x?: unknown; y?: unknown }
+        if (
+          typeof point.x !== 'number' || !Number.isFinite(point.x) ||
+          typeof point.y !== 'number' || !Number.isFinite(point.y) ||
+          point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1
+        ) {
+          throw new Error('Invalid drawing point.')
+        }
       }
 
       const cacheKey = `${data.roomId}:${data.strokeId}`
       const now = Date.now()
-      const lastValidation = authorizedDrawGuessStrokes.get(cacheKey)
+      let entry = authorizedDrawGuessStrokes.get(cacheKey)
 
-      if (!lastValidation || now - lastValidation >= 1000) {
-        await verifyDrawGuessMembership(data.roomId)
+      if (!entry) {
+        entry = { validatedAt: 0 }
+        authorizedDrawGuessStrokes.set(cacheKey, entry)
+      }
 
-        const state = await loadDrawGuessState(data.roomId)
+      if (entry.pending) {
+        const allowed = await entry.pending
+        if (!allowed) return
+        entry.validatedAt = Date.now()
+        entry.pending = undefined
+      } else if (now - entry.validatedAt >= 1000) {
+        const currentEntry = entry
+        currentEntry.pending = (async () => {
+          await verifyDrawGuessMembership(data.roomId as string)
+          const state = await loadDrawGuessState(data.roomId as string)
+          return (
+            state.status === 'drawing' &&
+            state.players[state.currentTurnIndex]?.userId === userId
+          )
+        })()
 
-        if (
-          state.status !== 'drawing' ||
-          state.players[state.currentTurnIndex]?.userId !== userId
-        ) {
-          authorizedDrawGuessStrokes.delete(cacheKey)
-          return
-        }
-
-        authorizedDrawGuessStrokes.set(cacheKey, now)
-
-        for (const [key, timestamp] of authorizedDrawGuessStrokes) {
-          if (now - timestamp > 5000) {
-            authorizedDrawGuessStrokes.delete(key)
+        try {
+          const allowed = await currentEntry.pending
+          currentEntry.pending = undefined
+          if (!allowed) {
+            authorizedDrawGuessStrokes.delete(cacheKey)
+            return
           }
+          currentEntry.validatedAt = Date.now()
+        } catch (error) {
+          authorizedDrawGuessStrokes.delete(cacheKey)
+          throw error
+        }
+      }
+
+      for (const [key, value] of authorizedDrawGuessStrokes) {
+        if (!value.pending && now - value.validatedAt > 5000) {
+          authorizedDrawGuessStrokes.delete(key)
         }
       }
 
       socket.to(data.roomId).emit('drawguess:stroke:live', {
         strokeId: data.strokeId,
-        point: { x: point.x, y: point.y },
+        points,
         color: data.color,
         width: data.width,
         mode: data.mode,
@@ -2536,6 +2572,25 @@ export function registerSocketHandlers(io: Server) {
       socket.emit('drawguess:error', error instanceof Error
         ? error.message
         : 'Unable to add drawing stroke.')
+    }
+  })
+
+  socket.on('drawguess:undo', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+      const data = payload as { roomId?: unknown }
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+      await verifyDrawGuessMembership(data.roomId)
+      const next = await mutateDrawGuessState(data.roomId, state =>
+        undoLastDrawGuessStroke(state, userId),
+      )
+      scheduleDrawGuessTimers(data.roomId, next)
+    } catch (error) {
+      socket.emit('drawguess:error', error instanceof Error
+        ? error.message
+        : 'Unable to undo the last stroke.')
     }
   })
 

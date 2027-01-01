@@ -31,6 +31,7 @@ export type DrawGuessGameState = {
   round: number
   status: DrawGuessStatus
   wordChoices: string[]
+  usedWords: string[]
   secretWord: string | null
   wordLength: number | null
   hintedPositions: number[]
@@ -45,7 +46,7 @@ export type DrawGuessGameState = {
 
 export type PublicDrawGuessState = Omit<
   DrawGuessGameState,
-  'secretWord' | 'wordChoices'
+  'secretWord' | 'wordChoices' | 'usedWords'
 > & {
   secretWord?: string
   hintedLetters?: { position: number; letter: string }[]
@@ -79,6 +80,7 @@ export function createDrawGuessGameState(): DrawGuessGameState {
     round: 0,
     status: 'waiting',
     wordChoices: [],
+    usedWords: [],
     secretWord: null,
     wordLength: null,
     hintedPositions: [],
@@ -114,6 +116,7 @@ export function parseDrawGuessGameState(
       ...parsed,
       players: parsed.players,
       wordChoices: parsed.wordChoices,
+      usedWords: Array.isArray(parsed.usedWords) ? parsed.usedWords : [],
       strokes: parsed.strokes,
       wordLength:
         typeof parsed.wordLength === 'number'
@@ -209,23 +212,36 @@ export function startDrawGuessGame(
     currentTurnIndex: 0,
     round: 1,
     status: 'choosing',
-    wordChoices: chooseWordChoices(),
+    wordChoices: chooseWordChoices([]),
+    usedWords: [],
     revision: state.revision + 1,
   }
 }
 
-function chooseWordChoices(previousWord?: string | null): string[] {
-  const availableSets = previousWord
-    ? WORD_SETS.filter(set =>
-        !set.some(word => word.toLowerCase() === previousWord.toLowerCase()),
-      )
-    : WORD_SETS
+function chooseWordChoices(
+  usedWords: string[],
+  previousWord?: string | null,
+): string[] {
+  const used = new Set(usedWords.map(word => word.toLowerCase()))
+  const previous = previousWord?.toLowerCase()
+  let available = WORD_SETS.flat().filter(
+    word => !used.has(word.toLowerCase()) && word.toLowerCase() !== previous,
+  )
 
-  const selected =
-    availableSets[Math.floor(Math.random() * availableSets.length)] ??
-    WORD_SETS[0]
+  // When the pool is nearly exhausted, start a fresh cycle but never repeat
+  // the word from the immediately preceding turn.
+  if (available.length < 3) {
+    available = WORD_SETS.flat().filter(
+      word => word.toLowerCase() !== previous,
+    )
+  }
 
-  return [...selected]
+  const choices: string[] = []
+  while (choices.length < 3 && available.length > 0) {
+    const index = Math.floor(Math.random() * available.length)
+    choices.push(available.splice(index, 1)[0])
+  }
+  return choices
 }
 
 export function selectDrawGuessWord(
@@ -254,6 +270,7 @@ export function selectDrawGuessWord(
     ...state,
     status: 'drawing',
     secretWord: selected,
+    usedWords: [...(state.usedWords ?? []), selected],
     wordLength: selected.length,
     wordChoices: [],
     deadline: now + DRAW_GUESS_TURN_MS,
@@ -316,6 +333,26 @@ export function addDrawGuessStroke(
         points: input.points.map(point => ({ ...point })),
       },
     ],
+    revision: state.revision + 1,
+  }
+}
+
+export function undoLastDrawGuessStroke(
+  state: DrawGuessGameState,
+  userId: string,
+): DrawGuessGameState {
+  if (state.status !== 'drawing') {
+    throw new Error('There is no active drawing turn.')
+  }
+  if (state.players[state.currentTurnIndex]?.userId !== userId) {
+    throw new Error('Only the current drawer can undo a stroke.')
+  }
+  if (state.strokes.length === 0) {
+    return state
+  }
+  return {
+    ...state,
+    strokes: state.strokes.slice(0, -1),
     revision: state.revision + 1,
   }
 }
@@ -483,7 +520,7 @@ function finishDrawGuessTurn(
     status: 'choosing',
     currentTurnIndex: nextTurnIndex,
     round: state.round + 1,
-    wordChoices: chooseWordChoices(state.secretWord),
+    wordChoices: chooseWordChoices(state.usedWords ?? [], state.secretWord),
     secretWord: null,
     wordLength: null,
     hintedPositions: [],
