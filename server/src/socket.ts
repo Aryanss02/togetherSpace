@@ -65,6 +65,8 @@ import {
   addDrawGuessStroke,
   guessDrawGuessWord,
   expireDrawGuessTurn,
+  revealDrawGuessHint,
+  requestDrawGuessStop,
   type DrawGuessGameState,
 } from './lib/drawGuessGameState.js'
 import {
@@ -95,6 +97,8 @@ export function registerSocketHandlers(io: Server) {
   const drawGuessTimers = new Map<string, {
     key: string
     countdown: ReturnType<typeof setTimeout> | null
+    hint60: ReturnType<typeof setTimeout> | null
+    hint90: ReturnType<typeof setTimeout> | null
     expiry: ReturnType<typeof setTimeout> | null
   }>()
 
@@ -221,6 +225,9 @@ export function registerSocketHandlers(io: Server) {
   io.on('connection', (rawSocket) => {
     const socket = rawSocket as AuthenticatedSocket
     const userId = socket.data.userId
+
+    // Live drawing authorization cache, scoped to this socket.
+    const authorizedDrawGuessStrokes = new Map<string, number>()
 
     if (!userId) {
       socket.disconnect(true)
@@ -977,7 +984,7 @@ export function registerSocketHandlers(io: Server) {
       try {
         if (!payload || typeof payload !== 'object') return
         const data = payload as { roomId?: unknown; emoji?: unknown }
-        const validEmojis = ['ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â°ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã¢â‚¬Â¹Ãƒâ€¦Ã¢â‚¬Å“ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡', 'ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â°ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚ÂÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¥', 'ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¤ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¯ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â', 'ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â°ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã¢â‚¬Â¹Ãƒâ€¦Ã¢â‚¬Å“ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â½', 'ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â°ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¹Ã…â€œÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â', 'ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â°ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã¢â‚¬Â¹Ãƒâ€¦Ã¢â‚¬Å“ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â­']
+        const validEmojis = ['ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¹ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡', 'ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¥', 'ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¤ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¯ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â', 'ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¹ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â½', 'ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¹Ãƒâ€¦Ã¢â‚¬Å“ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â', 'ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â°ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¸ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¹ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â­']
         if (
           typeof data.roomId !== 'string' ||
           typeof data.emoji !== 'string' ||
@@ -1608,6 +1615,8 @@ export function registerSocketHandlers(io: Server) {
 
     if (state.status !== 'drawing' || !state.deadline) {
       if (existing?.countdown) clearTimeout(existing.countdown)
+      if (existing?.hint60) clearTimeout(existing.hint60)
+      if (existing?.hint90) clearTimeout(existing.hint90)
       if (existing?.expiry) clearTimeout(existing.expiry)
       drawGuessTimers.delete(roomId)
       return
@@ -1615,19 +1624,41 @@ export function registerSocketHandlers(io: Server) {
 
     const key = `${state.matchId}:${state.currentTurnIndex}:${state.deadline}`
 
-    // Strokes change revision, but must not restart this turn's timer.
+    // Strokes and hints must not restart the current turn timer.
     if (existing?.key === key) return
 
     if (existing?.countdown) clearTimeout(existing.countdown)
+    if (existing?.hint60) clearTimeout(existing.hint60)
+    if (existing?.hint90) clearTimeout(existing.hint90)
     if (existing?.expiry) clearTimeout(existing.expiry)
 
     const timer = {
       key,
       countdown: null as ReturnType<typeof setTimeout> | null,
+      hint60: null as ReturnType<typeof setTimeout> | null,
+      hint90: null as ReturnType<typeof setTimeout> | null,
       expiry: null as ReturnType<typeof setTimeout> | null,
     }
 
     drawGuessTimers.set(roomId, timer)
+
+    const revealHint = async () => {
+      if (drawGuessTimers.get(roomId) !== timer) return
+
+      try {
+        const current = await loadDrawGuessState(roomId)
+        const currentKey =
+          `${current.matchId}:${current.currentTurnIndex}:${current.deadline}`
+
+        if (currentKey !== key || current.status !== 'drawing') return
+
+        await mutateDrawGuessState(roomId, latest =>
+          revealDrawGuessHint(latest, Date.now()),
+        )
+      } catch (error) {
+        console.error('[DrawGuess] Hint reveal failed:', error)
+      }
+    }
 
     const countdownDelay = state.deadline - Date.now() - 10_000
 
@@ -1641,6 +1672,26 @@ export function registerSocketHandlers(io: Server) {
         })
       }, countdownDelay)
     }
+
+    // Reveal the first letter at 60 seconds.
+    const hint60Delay = Math.max(
+      0,
+      state.deadline - Date.now() - 60_000,
+    )
+
+    timer.hint60 = setTimeout(() => {
+      void revealHint()
+    }, hint60Delay)
+
+    // Reveal the second letter at 90 seconds.
+    const hint90Delay = Math.max(
+      0,
+      state.deadline - Date.now() - 90_000,
+    )
+
+    timer.hint90 = setTimeout(() => {
+      void revealHint()
+    }, hint90Delay)
 
     const expiryDelay = Math.max(0, state.deadline - Date.now())
 
@@ -2381,6 +2432,81 @@ export function registerSocketHandlers(io: Server) {
     }
   })
 
+  socket.on('drawguess:stroke:live', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as {
+        roomId?: unknown
+        strokeId?: unknown
+        point?: unknown
+        color?: unknown
+        width?: unknown
+        mode?: unknown
+      }
+
+      if (
+        typeof data.roomId !== 'string' || data.roomId.length > 100 ||
+        typeof data.strokeId !== 'string' || data.strokeId.length > 80 ||
+        !data.point || typeof data.point !== 'object' ||
+        typeof data.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(data.color) ||
+        typeof data.width !== 'number' || !Number.isFinite(data.width) ||
+        data.width < 1 || data.width > 30 ||
+        (data.mode !== 'draw' && data.mode !== 'erase')
+      ) {
+        throw new Error('Invalid live drawing data.')
+      }
+
+      const point = data.point as { x?: unknown; y?: unknown }
+
+      if (
+        typeof point.x !== 'number' || !Number.isFinite(point.x) ||
+        typeof point.y !== 'number' || !Number.isFinite(point.y) ||
+        point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1
+      ) {
+        throw new Error('Invalid drawing point.')
+      }
+
+      const cacheKey = `${data.roomId}:${data.strokeId}`
+      const now = Date.now()
+      const lastValidation = authorizedDrawGuessStrokes.get(cacheKey)
+
+      if (!lastValidation || now - lastValidation >= 1000) {
+        await verifyDrawGuessMembership(data.roomId)
+
+        const state = await loadDrawGuessState(data.roomId)
+
+        if (
+          state.status !== 'drawing' ||
+          state.players[state.currentTurnIndex]?.userId !== userId
+        ) {
+          authorizedDrawGuessStrokes.delete(cacheKey)
+          return
+        }
+
+        authorizedDrawGuessStrokes.set(cacheKey, now)
+
+        for (const [key, timestamp] of authorizedDrawGuessStrokes) {
+          if (now - timestamp > 5000) {
+            authorizedDrawGuessStrokes.delete(key)
+          }
+        }
+      }
+
+      socket.to(data.roomId).emit('drawguess:stroke:live', {
+        strokeId: data.strokeId,
+        point: { x: point.x, y: point.y },
+        color: data.color,
+        width: data.width,
+        mode: data.mode,
+      })
+    } catch (error) {
+      socket.emit(
+        'drawguess:error',
+        error instanceof Error ? error.message : 'Unable to sync live drawing.',
+      )
+    }
+  })
   socket.on('drawguess:stroke', async (payload: unknown) => {
     try {
       if (!payload || typeof payload !== 'object') return
@@ -2413,6 +2539,30 @@ export function registerSocketHandlers(io: Server) {
     }
   })
 
+  socket.on('drawguess:stop', async (payload: unknown) => {
+    try {
+      if (!payload || typeof payload !== 'object') return
+
+      const data = payload as { roomId?: unknown }
+
+      if (typeof data.roomId !== 'string' || data.roomId.length > 100) {
+        throw new Error('Invalid room.')
+      }
+
+      await verifyDrawGuessMembership(data.roomId)
+
+      const next = await mutateDrawGuessState(data.roomId, state =>
+        requestDrawGuessStop(state, userId),
+      )
+
+      scheduleDrawGuessTimers(data.roomId, next)
+    } catch (error) {
+      socket.emit(
+        'drawguess:error',
+        error instanceof Error ? error.message : 'Unable to request game stop.',
+      )
+    }
+  })
   socket.on('drawguess:guess', async (payload: unknown) => {
     try {
       if (!payload || typeof payload !== 'object') return

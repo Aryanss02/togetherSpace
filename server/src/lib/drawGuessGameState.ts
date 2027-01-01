@@ -1,3 +1,4 @@
+
 import { randomUUID } from 'node:crypto'
 
 export type DrawGuessStatus = 'waiting' | 'choosing' | 'drawing' | 'finished'
@@ -31,6 +32,9 @@ export type DrawGuessGameState = {
   status: DrawGuessStatus
   wordChoices: string[]
   secretWord: string | null
+  wordLength: number | null
+  hintedPositions: number[]
+  stopRequests: string[]
   deadline: number | null
   strokes: DrawGuessStroke[]
   lastRoundResult: {
@@ -44,10 +48,11 @@ export type PublicDrawGuessState = Omit<
   'secretWord' | 'wordChoices'
 > & {
   secretWord?: string
+  hintedLetters?: { position: number; letter: string }[]
   wordChoices?: string[]
 }
 
-export const DRAW_GUESS_TURN_MS = 60_000
+export const DRAW_GUESS_TURN_MS = 120_000
 export const DRAW_GUESS_MIN_PLAYERS = 2
 export const DRAW_GUESS_MAX_PLAYERS = 6
 
@@ -75,6 +80,9 @@ export function createDrawGuessGameState(): DrawGuessGameState {
     status: 'waiting',
     wordChoices: [],
     secretWord: null,
+    wordLength: null,
+    hintedPositions: [],
+    stopRequests: [],
     deadline: null,
     strokes: [],
     lastRoundResult: null,
@@ -87,18 +95,46 @@ export function parseDrawGuessGameState(
   if (!value) return null
 
   try {
-    const state = JSON.parse(value) as DrawGuessGameState
+    const parsed = JSON.parse(value) as Partial<DrawGuessGameState>
 
     if (
-      state.version !== 1 ||
-      !Array.isArray(state.players) ||
-      state.players.length > DRAW_GUESS_MAX_PLAYERS ||
-      !Array.isArray(state.wordChoices) ||
-      !Array.isArray(state.strokes) ||
-      !['waiting', 'choosing', 'drawing', 'finished'].includes(state.status)
-    ) return null
+      parsed.version !== 1 ||
+      !Array.isArray(parsed.players) ||
+      parsed.players.length > DRAW_GUESS_MAX_PLAYERS ||
+      !Array.isArray(parsed.wordChoices) ||
+      !Array.isArray(parsed.strokes) ||
+      !['waiting', 'choosing', 'drawing', 'finished'].includes(
+        parsed.status ?? '',
+      )
+    ) {
+      return null
+    }
 
-    return state
+    return {
+      ...parsed,
+      players: parsed.players,
+      wordChoices: parsed.wordChoices,
+      strokes: parsed.strokes,
+      wordLength:
+        typeof parsed.wordLength === 'number'
+          ? parsed.wordLength
+          : parsed.secretWord?.length ?? null,
+      hintedPositions: Array.isArray(parsed.hintedPositions)
+        ? parsed.hintedPositions
+        : [],
+      stopRequests: Array.isArray(parsed.stopRequests)
+        ? parsed.stopRequests
+        : [],
+      lastRoundResult: parsed.lastRoundResult ?? null,
+      deadline: parsed.deadline ?? null,
+      secretWord: parsed.secretWord ?? null,
+      currentTurnIndex: parsed.currentTurnIndex ?? 0,
+      round: parsed.round ?? 0,
+      revision: parsed.revision ?? 0,
+      matchId: parsed.matchId ?? randomUUID(),
+      status: parsed.status ?? 'waiting',
+      version: 1,
+    } as DrawGuessGameState
   } catch {
     return null
   }
@@ -117,6 +153,13 @@ export function toPublicDrawGuessState(
 
   return {
     ...publicState,
+    hintedLetters:
+      state.status === 'drawing' && secretWord
+        ? state.hintedPositions.map(position => ({
+            position,
+            letter: secretWord[position],
+          }))
+        : [],
     ...(state.status === 'finished' && secretWord
       ? { secretWord }
       : {}),
@@ -127,12 +170,16 @@ export function toPrivateDrawGuessState(
   state: DrawGuessGameState,
   userId: string,
 ): PublicDrawGuessState {
-  const isDrawer = state.players[state.currentTurnIndex]?.userId === userId
+  const isDrawer =
+    state.players[state.currentTurnIndex]?.userId === userId
 
   return {
     ...toPublicDrawGuessState(state),
     ...(isDrawer && state.status === 'choosing'
       ? { wordChoices: [...state.wordChoices] }
+      : {}),
+    ...(isDrawer && state.status === 'drawing' && state.secretWord
+      ? { secretWord: state.secretWord }
       : {}),
   }
 }
@@ -152,15 +199,13 @@ export function startDrawGuessGame(
     uniqueIds.length > DRAW_GUESS_MAX_PLAYERS ||
     uniqueIds.some(id => !id)
   ) {
-    throw new Error('Draw & Guess requires 2–6 unique players.')
+    throw new Error('Draw & Guess requires 2â€“6 unique players.')
   }
-
-  const players = uniqueIds.map(userId => ({ userId, score: 0 }))
 
   return {
     ...createDrawGuessGameState(),
     matchId: randomUUID(),
-    players,
+    players: uniqueIds.map(userId => ({ userId, score: 0 })),
     currentTurnIndex: 0,
     round: 1,
     status: 'choosing',
@@ -169,8 +214,17 @@ export function startDrawGuessGame(
   }
 }
 
-function chooseWordChoices(): string[] {
-  const selected = WORD_SETS[Math.floor(Math.random() * WORD_SETS.length)]
+function chooseWordChoices(previousWord?: string | null): string[] {
+  const availableSets = previousWord
+    ? WORD_SETS.filter(set =>
+        !set.some(word => word.toLowerCase() === previousWord.toLowerCase()),
+      )
+    : WORD_SETS
+
+  const selected =
+    availableSets[Math.floor(Math.random() * availableSets.length)] ??
+    WORD_SETS[0]
+
   return [...selected]
 }
 
@@ -192,14 +246,18 @@ export function selectDrawGuessWord(
     choice => choice.toLowerCase() === word.trim().toLowerCase(),
   )
 
-  if (!selected) throw new Error('Choose one of the three offered words.')
+  if (!selected) {
+    throw new Error('Choose one of the three offered words.')
+  }
 
   return {
     ...state,
     status: 'drawing',
     secretWord: selected,
+    wordLength: selected.length,
     wordChoices: [],
     deadline: now + DRAW_GUESS_TURN_MS,
+    hintedPositions: [],
     strokes: [],
     lastRoundResult: null,
     revision: state.revision + 1,
@@ -226,10 +284,14 @@ export function addDrawGuessStroke(
     input.points.some(point =>
       !Number.isFinite(point.x) ||
       !Number.isFinite(point.y) ||
-      point.x < 0 || point.x > 1 ||
-      point.y < 0 || point.y > 1
+      point.x < 0 ||
+      point.x > 1 ||
+      point.y < 0 ||
+      point.y > 1
     ) ||
-    (input.mode !== undefined && input.mode !== 'draw' && input.mode !== 'erase') ||
+    (input.mode !== undefined &&
+      input.mode !== 'draw' &&
+      input.mode !== 'erase') ||
     typeof input.color !== 'string' ||
     !/^#[0-9a-fA-F]{6}$/.test(input.color) ||
     !Number.isFinite(input.width) ||
@@ -254,6 +316,52 @@ export function addDrawGuessStroke(
         points: input.points.map(point => ({ ...point })),
       },
     ],
+    revision: state.revision + 1,
+  }
+}
+
+export function revealDrawGuessHint(
+  state: DrawGuessGameState,
+  now = Date.now(),
+): DrawGuessGameState {
+  if (
+    state.status !== 'drawing' ||
+    !state.secretWord ||
+    !state.deadline
+  ) {
+    return state
+  }
+
+  const elapsed = now - (state.deadline - DRAW_GUESS_TURN_MS)
+
+  const requiredHints =
+    elapsed >= 90_000 ? 2 : elapsed >= 60_000 ? 1 : 0
+
+  if (requiredHints <= state.hintedPositions.length) {
+    return state
+  }
+
+  const availablePositions = Array.from(
+    { length: state.secretWord.length },
+    (_, index) => index,
+  ).filter(index => !state.hintedPositions.includes(index))
+
+  const nextHints = [...state.hintedPositions]
+
+  while (
+    nextHints.length < requiredHints &&
+    availablePositions.length > 0
+  ) {
+    const randomIndex = Math.floor(
+      Math.random() * availablePositions.length,
+    )
+
+    nextHints.push(availablePositions.splice(randomIndex, 1)[0])
+  }
+
+  return {
+    ...state,
+    hintedPositions: nextHints.sort((a, b) => a - b),
     revision: state.revision + 1,
   }
 }
@@ -293,8 +401,14 @@ export function guessDrawGuessWord(
   }
 
   const players = state.players.map(player => {
-    if (player.userId === userId) return { ...player, score: player.score + 2 }
-    if (player.userId === drawer.userId) return { ...player, score: player.score + 1 }
+    if (player.userId === userId) {
+      return { ...player, score: player.score + 2 }
+    }
+
+    if (player.userId === drawer.userId) {
+      return { ...player, score: player.score + 1 }
+    }
+
     return player
   })
 
@@ -316,23 +430,63 @@ export function expireDrawGuessTurn(
   return finishDrawGuessTurn(state, state.players, null)
 }
 
+export function requestDrawGuessStop(
+  state: DrawGuessGameState,
+  userId: string,
+): DrawGuessGameState {
+  if (state.status === 'waiting' || state.status === 'finished') {
+    throw new Error('There is no active game to stop.')
+  }
+
+  if (!state.players.some(player => player.userId === userId)) {
+    throw new Error('You are not a player in this game.')
+  }
+
+  if (state.stopRequests.includes(userId)) {
+    return state
+  }
+
+  const stopRequests = [...state.stopRequests, userId]
+  const everyoneAgreed = state.players.every(player =>
+    stopRequests.includes(player.userId),
+  )
+
+  if (!everyoneAgreed) {
+    return {
+      ...state,
+      stopRequests,
+      revision: state.revision + 1,
+    }
+  }
+
+  return {
+    ...state,
+    status: 'finished',
+    wordChoices: [],
+    deadline: null,
+    stopRequests,
+    revision: state.revision + 1,
+  }
+}
+
 function finishDrawGuessTurn(
   state: DrawGuessGameState,
   players: DrawGuessPlayer[],
   guessedBy: string | null,
 ): DrawGuessGameState {
-  const finishedRound = state.currentTurnIndex + 1 >= state.players.length
+  const nextTurnIndex =
+    (state.currentTurnIndex + 1) % state.players.length
 
   return {
     ...state,
     players,
-    status: finishedRound ? 'finished' : 'choosing',
-    currentTurnIndex: finishedRound
-      ? state.currentTurnIndex
-      : (state.currentTurnIndex + 1) % state.players.length,
-    round: finishedRound ? state.round : state.round + 1,
-    wordChoices: finishedRound ? [] : chooseWordChoices(),
-    secretWord: state.secretWord,
+    status: 'choosing',
+    currentTurnIndex: nextTurnIndex,
+    round: state.round + 1,
+    wordChoices: chooseWordChoices(state.secretWord),
+    secretWord: null,
+    wordLength: null,
+    hintedPositions: [],
     deadline: null,
     strokes: [],
     lastRoundResult: {

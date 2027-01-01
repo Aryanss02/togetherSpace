@@ -26,6 +26,10 @@ type DrawGuessState = {
   status: 'waiting' | 'choosing' | 'drawing' | 'finished'
   wordChoices?: string[]
   secretWord?: string
+  wordLength?: number | null
+  hintedPositions?: number[]
+  hintedLetters?: { position: number; letter: string }[]
+  stopRequests?: string[]
   deadline: number | null
   strokes: Stroke[]
   lastRoundResult: { word: string; guessedBy: string | null } | null
@@ -55,9 +59,11 @@ export default function DrawGuessGame({
   const [color, setColor] = useState(COLORS[0])
   const [brushWidth, setBrushWidth] = useState(5)
   const [tool, setTool] = useState<'draw' | 'erase'>('draw')
-  const [remaining, setRemaining] = useState(60)
+  const [remaining, setRemaining] = useState(120)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const activeStrokeRef = useRef<Point[] | null>(null)
+  const activeStrokeIdRef = useRef<string | null>(null)
+  const remoteStrokePointsRef = useRef(new Map<string, Point>())
 
   const currentPlayer = game?.players[game.currentTurnIndex]
   const isDrawer = currentPlayer?.userId === userId
@@ -80,23 +86,59 @@ export default function DrawGuessGame({
 
     const handleError = (message: string) => setError(message || 'Something went wrong.')
 
+    const handleLiveStroke = (data: {
+      strokeId: string
+      point: Point
+      color: string
+      width: number
+      mode: 'draw' | 'erase'
+    }) => {
+      const canvas = canvasRef.current
+      const ctx = canvas?.getContext('2d')
+      if (!ctx || !data?.strokeId || !data.point) return
+
+      ctx.globalCompositeOperation = data.mode === 'erase' ? 'destination-out' : 'source-over'
+      ctx.strokeStyle = data.color
+      ctx.fillStyle = data.color
+      ctx.lineWidth = data.width
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+
+      const previous = remoteStrokePointsRef.current.get(data.strokeId)
+      ctx.beginPath()
+
+      if (previous) {
+        ctx.moveTo(previous.x * CANVAS_WIDTH, previous.y * CANVAS_HEIGHT)
+        ctx.lineTo(data.point.x * CANVAS_WIDTH, data.point.y * CANVAS_HEIGHT)
+        ctx.stroke()
+      } else {
+        ctx.arc(data.point.x * CANVAS_WIDTH, data.point.y * CANVAS_HEIGHT, data.width / 2, 0, Math.PI * 2)
+        ctx.fill()
+      }
+
+      remoteStrokePointsRef.current.set(data.strokeId, data.point)
+      ctx.globalCompositeOperation = 'source-over'
+    }
+
     const sync = () => socket.emit('drawguess:sync', { roomId })
 
     socket.on('drawguess:state', handleState)
     socket.on('drawguess:error', handleError)
+    socket.on('drawguess:stroke:live', handleLiveStroke)
     socket.on('connect', sync)
     if (socket.connected) sync()
 
     return () => {
       socket.off('drawguess:state', handleState)
       socket.off('drawguess:error', handleError)
+      socket.off('drawguess:stroke:live', handleLiveStroke)
       socket.off('connect', sync)
     }
   }, [socket, roomId])
 
   useEffect(() => {
     if (!game?.deadline || game.status !== 'drawing') {
-      setRemaining(60)
+      setRemaining(120)
       return
     }
 
@@ -110,6 +152,9 @@ export default function DrawGuessGame({
     const canvas = canvasRef.current
     const context = canvas?.getContext('2d')
     if (!canvas || !context) return
+
+    // Preserve the in-progress local stroke during remote state updates.
+    if (activeStrokeRef.current) return
 
     context.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT)
     context.fillStyle = '#ffffff'
@@ -142,44 +187,122 @@ export default function DrawGuessGame({
 
   const startDrawing = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!isDrawer || game?.status !== 'drawing') return
+
+    event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
-    activeStrokeRef.current = [getPoint(event)]
+
+    const point = getPoint(event)
+    activeStrokeRef.current = [point]
+    const strokeId = crypto.randomUUID()
+    activeStrokeIdRef.current = strokeId
+
+    socket?.emit('drawguess:stroke:live', {
+      roomId,
+      strokeId,
+      point,
+      color,
+      width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
+      mode: tool,
+    })
+
+    // Render immediately, including a tap without pointer movement.
+    const context = canvasRef.current?.getContext('2d')
+    if (!context) return
+
+    const width = tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth
+
+    context.globalCompositeOperation =
+      tool === 'erase' ? 'destination-out' : 'source-over'
+    context.fillStyle = color
+    context.beginPath()
+    context.arc(
+      point.x * CANVAS_WIDTH,
+      point.y * CANVAS_HEIGHT,
+      width / 2,
+      0,
+      Math.PI * 2,
+    )
+    context.fill()
+    context.globalCompositeOperation = 'source-over'
   }
 
   const continueDrawing = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!activeStrokeRef.current) return
-    const points = activeStrokeRef.current
-    const next = getPoint(event)
-    if (points.length < 250) points.push(next)
+
+    event.preventDefault()
 
     const context = canvasRef.current?.getContext('2d')
-    if (!context || points.length < 2) return
-    const previous = points[points.length - 2]
-    context.globalCompositeOperation = tool === 'erase' ? 'destination-out' : 'source-over'
-    context.beginPath()
-    context.strokeStyle = color
-    context.lineWidth = tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth
-    context.lineCap = 'round'
-    context.lineJoin = 'round'
-    context.moveTo(previous.x * CANVAS_WIDTH, previous.y * CANVAS_HEIGHT)
-    context.lineTo(next.x * CANVAS_WIDTH, next.y * CANVAS_HEIGHT)
-    context.stroke()
+    if (!context) return
+
+    const nativeEvent = event.nativeEvent
+    const coalescedEvents = nativeEvent.getCoalescedEvents?.() ?? []
+    const pointerEvents = coalescedEvents.length
+      ? coalescedEvents
+      : [nativeEvent]
+
+    for (const pointerEvent of pointerEvents) {
+      const rect = event.currentTarget.getBoundingClientRect()
+      const next: Point = {
+        x: Math.min(1, Math.max(0, (pointerEvent.clientX - rect.left) / rect.width)),
+        y: Math.min(1, Math.max(0, (pointerEvent.clientY - rect.top) / rect.height)),
+      }
+
+      const points = activeStrokeRef.current
+      if (!points || points.length >= 250) break
+
+      const previous = points[points.length - 1]
+      points.push(next)
+
+      if (socket && activeStrokeIdRef.current) {
+        socket.emit('drawguess:stroke:live', {
+          roomId,
+          strokeId: activeStrokeIdRef.current,
+          point: next,
+          color,
+          width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
+          mode: tool,
+        })
+      }
+
+      context.globalCompositeOperation =
+        tool === 'erase' ? 'destination-out' : 'source-over'
+      context.beginPath()
+      context.strokeStyle = color
+      context.lineWidth = tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth
+      context.lineCap = 'round'
+      context.lineJoin = 'round'
+      context.moveTo(previous.x * CANVAS_WIDTH, previous.y * CANVAS_HEIGHT)
+      context.lineTo(next.x * CANVAS_WIDTH, next.y * CANVAS_HEIGHT)
+      context.stroke()
+    }
+
+    context.globalCompositeOperation = 'source-over'
   }
 
   const finishDrawing = () => {
     const points = activeStrokeRef.current
     activeStrokeRef.current = null
+    activeStrokeIdRef.current = null
+
     if (!socket || !points?.length || !isDrawer) return
 
     socket.emit('drawguess:stroke', {
       roomId,
-      stroke: { color, width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth, mode: tool, points },
+      stroke: {
+        color,
+        width: tool === 'erase' ? Math.max(brushWidth, 18) : brushWidth,
+        mode: tool,
+        points,
+      },
     })
   }
-
   const startGame = () => {
     setError('')
     socket?.emit('drawguess:start', { roomId })
+  }
+
+  const requestStop = () => {
+    socket?.emit('drawguess:stop', { roomId })
   }
 
   const selectWord = (word: string) => {
@@ -221,7 +344,7 @@ export default function DrawGuessGame({
                 {game?.status === 'choosing'
                   ? isDrawer ? 'Choose a word to draw' : `${memberName(currentPlayer?.userId ?? '')} is choosing a word`
                   : game?.status === 'drawing'
-                    ? isDrawer ? 'Your turn — draw the word!' : `${memberName(currentPlayer?.userId ?? '')} is drawing`
+                    ? isDrawer ? 'Your turn â€” draw the word!' : `${memberName(currentPlayer?.userId ?? '')} is drawing`
                     : game?.status === 'finished' ? 'Game finished' : 'Ready to play?'}
               </p>
             </div>
@@ -257,6 +380,23 @@ export default function DrawGuessGame({
             </div>
           )}
 
+          {(game?.status === 'drawing' || game?.status === 'choosing') && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/20 bg-amber-500/5 px-3 py-2">
+              <div className="text-xs text-amber-200">
+                {(game.stopRequests ?? []).length > 0
+                  ? `Stop requested by ${(game.stopRequests ?? []).length} of ${game.players.length} players.`
+                  : 'The game continues until everyone agrees to stop.'}
+              </div>
+              <button
+                onClick={requestStop}
+                disabled={(game.stopRequests ?? []).includes(userId)}
+                className="rounded-lg border border-amber-400/30 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {(game.stopRequests ?? []).includes(userId) ? 'Stop requested' : 'Request to stop'}
+              </button>
+            </div>
+          )}
+
           <div className="overflow-hidden rounded-xl bg-white">
             <canvas
               ref={canvasRef}
@@ -271,6 +411,25 @@ export default function DrawGuessGame({
           </div>
 
           {game?.status === 'drawing' && !isDrawer && (
+            <div className="rounded-xl border border-violet-500/20 bg-violet-500/10 px-4 py-3 text-center">
+              <p className="mb-2 text-xs uppercase tracking-wider text-violet-300">Guess the word</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                {Array.from({ length: game.wordLength ?? 0 }, (_, index) => {
+                  const hint = game.hintedLetters?.find(item => item.position === index)
+                  return (
+                    <span key={index} className="flex h-10 min-w-8 items-center justify-center border-b-2 border-violet-300 px-1 text-xl font-bold uppercase">
+                      {hint?.letter ?? ''}
+                    </span>
+                  )
+                })}
+              </div>
+              <p className="mt-2 text-xs text-gray-400">
+                {game.hintedLetters?.length ? `${game.hintedLetters.length} letter hint${game.hintedLetters.length === 1 ? '' : 's'} revealed` : 'Letters will be revealed as time passes'}
+              </p>
+            </div>
+          )}
+
+          {game?.status === 'drawing' && !isDrawer && (
             <form onSubmit={submitGuess} className="flex gap-2">
               <input value={guess} onChange={event => setGuess(event.target.value)} maxLength={40} placeholder="Type your guess..." className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-white outline-none focus:border-violet-500" />
               <button type="submit" disabled={!guess.trim()} className="rounded-xl bg-violet-600 px-5 font-semibold hover:bg-violet-500 disabled:opacity-40">Guess</button>
@@ -279,15 +438,15 @@ export default function DrawGuessGame({
 
           {game?.status === 'finished' && (
             <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-center">
-              <p className="text-lg font-bold text-emerald-300">Everyone has taken a turn!</p>
-              <p className="mt-1 text-sm text-gray-300">Final word: {game.secretWord ?? game.lastRoundResult?.word ?? '—'}</p>
+              <p className="text-lg font-bold text-emerald-300">Game stopped by mutual agreement</p>
+              <p className="mt-1 text-sm text-gray-300">Everyone agreed to end the game.</p>
             </div>
           )}
 
           {(!game || game.status === 'waiting') && (
             <div className="space-y-3 py-5 text-center">
               <p className="text-gray-300">Draw a word while everyone else tries to guess it.</p>
-              <p className="text-sm text-gray-500">2–6 players · 60 seconds per drawing turn</p>
+              <p className="text-sm text-gray-500">6“6 players Â· 60 seconds per drawing turn</p>
               <button onClick={startGame} disabled={!socket || members.length < 2 || members.length > 6} className="mx-auto inline-flex items-center gap-2 rounded-xl bg-violet-600 px-6 py-3 font-semibold hover:bg-violet-500 disabled:opacity-40">
                 <Play size={17} /> Start game
               </button>
@@ -297,7 +456,7 @@ export default function DrawGuessGame({
           )}
 
           {game?.status === 'choosing' && !isDrawer && (
-            <p className="py-4 text-center text-sm text-gray-400">Waiting for the drawer to choose a word…</p>
+            <p className="py-4 text-center text-sm text-gray-400">Waiting for the drawer to choose a wordâ€¦</p>
           )}
         </div>
 

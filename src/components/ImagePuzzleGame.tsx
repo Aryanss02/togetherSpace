@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react'
+﻿import { useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   ArrowLeft, CheckCircle2, Eye, ImagePlus, LoaderCircle,
   Trophy, Users, Volume2, VolumeX, RefreshCw,
@@ -37,6 +37,8 @@ type ActiveDrag = {
   clientY: number
   offsetX: number
   offsetY: number
+  width: number
+  height: number
 }
 
 type Props = {
@@ -390,8 +392,10 @@ export default function ImagePuzzleGame({
       pointerId: event.pointerId,
       clientX: event.clientX,
       clientY: event.clientY,
-      offsetX: (event.clientX - (bounds.left + bounds.width / 2)) / bounds.width,
-      offsetY: (event.clientY - (bounds.top + bounds.height / 2)) / bounds.height,
+      offsetX: event.clientX - bounds.left,
+      offsetY: event.clientY - bounds.top,
+      width: bounds.width,
+      height: bounds.height,
     })
     setError('')
   }
@@ -407,8 +411,8 @@ export default function ImagePuzzleGame({
     if (!dragging || dragging.pointerId !== event.pointerId || !game) return
 
     const rect = boardRef.current?.getBoundingClientRect()
-    const centerX = event.clientX - dragging.offsetX * (rect ? rect.width * 1.52 / game.columns : 0)
-    const centerY = event.clientY - dragging.offsetY * (rect ? rect.height * 1.52 / game.rows : 0)
+    const centerX = event.clientX - dragging.offsetX + dragging.width / 2
+    const centerY = event.clientY - dragging.offsetY + dragging.height / 2
 
     if (
       rect && rect.width > 0 && rect.height > 0 &&
@@ -559,7 +563,7 @@ export default function ImagePuzzleGame({
               <>
                 <ImagePlus className="mb-2 text-violet-300" size={30} />
                 <span className="text-sm font-semibold text-white">Choose image</span>
-                <span className="mt-1 text-[11px] text-gray-500">JPG, PNG or other image formats Â· Max 12 MB</span>
+                <span className="mt-1 text-[11px] text-gray-500">JPG, PNG or other image formats Ã‚Â· Max 12 MB</span>
               </>
             )}
             <input
@@ -608,14 +612,14 @@ export default function ImagePuzzleGame({
         <>
           <div className="mb-5 grid grid-cols-2 gap-3">
             <div className="rounded-xl border border-violet-400/20 bg-violet-500/[0.07] p-3">
-              <p className="text-[11px] text-gray-400">Player A Â· {playerAName}</p>
+              <p className="text-[11px] text-gray-400">Player A Ã‚Â· {playerAName}</p>
               <p className="mt-1 text-2xl font-black text-violet-200 tabular-nums">
                 {game.scores.A}
               </p>
               <p className="text-[10px] text-gray-500">pieces placed</p>
             </div>
             <div className="rounded-xl border border-cyan-400/20 bg-cyan-500/[0.06] p-3">
-              <p className="text-[11px] text-gray-400">Player B Â· {playerBName}</p>
+              <p className="text-[11px] text-gray-400">Player B Ã‚Â· {playerBName}</p>
               <p className="mt-1 text-2xl font-black text-cyan-200 tabular-nums">
                 {game.scores.B}
               </p>
@@ -828,14 +832,10 @@ export default function ImagePuzzleGame({
             <div
               className="pointer-events-none fixed z-[1000]"
               style={{
-                left: dragging.clientX - dragging.offsetX * (boardRef.current ? boardRef.current.clientWidth * 1.52 / game.columns : 0),
-                top: dragging.clientY - dragging.offsetY * (boardRef.current ? boardRef.current.clientHeight * 1.52 / game.rows : 0),
-                width: boardRef.current
-                  ? `${boardRef.current.clientWidth * 1.52 / game.columns}px`
-                  : '72px',
-                height: boardRef.current
-                  ? `${boardRef.current.clientHeight * 1.52 / game.rows}px`
-                  : '72px',
+                left: dragging.clientX - dragging.offsetX,
+                top: dragging.clientY - dragging.offsetY,
+                width: `${dragging.width}px`,
+                height: `${dragging.height}px`,
                 transform: 'translate(-50%, -50%)',
               }}
             >
